@@ -1,17 +1,14 @@
 {
   "name": "reportmanager",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "private": true,
   "type": "module",
   "scripts": {
-    "sync": "node scripts/sync-sheets.mjs",
     "backup": "node scripts/firestore-maintenance.mjs backup",
     "cleanup": "node scripts/firestore-maintenance.mjs cleanup",
     "check": "node scripts/firestore-maintenance.mjs check"
   },
   "dependencies": {
-    "firebase-admin": "^13.4.0",
-    "googleapis": "^144.0.0",
-    "xlsx": "^0.18.5"
+    "firebase-admin": "^13.4.0"
   }
 }

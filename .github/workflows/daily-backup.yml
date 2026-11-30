@@ -1,9 +1,13 @@
-name: Daily Firestore backup
+name: Manual Firestore Backup
 
 on:
-  schedule:
-    - cron: '0 18 * * *' # 01:00 Asia/Bangkok
   workflow_dispatch:
+    inputs:
+      run_cleanup:
+        description: 'ล้างรายการในถังขยะที่ถูกย้ายเกิน 30 วันหลังสำรองข้อมูลสำเร็จ'
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -39,7 +43,8 @@ jobs:
           retention-days: 30
           if-no-files-found: error
 
-      - name: Purge data older than 30 days after backup upload succeeds
+      - name: Purge trash older than 30 days (optional)
+        if: ${{ inputs.run_cleanup == true }}
         run: npm run cleanup
         env:
           FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}

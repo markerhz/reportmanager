@@ -4,7 +4,6 @@ import { getFirestore } from 'firebase-admin/firestore';
 
 const RETENTION_DAYS = 30;
 const FIREBASE_PROJECT_ID = 'live-event-report';
-const FIRESTORE_BASE = `https://firestore.googleapis.com/v1/projects/${FIREBASE_PROJECT_ID}/databases/(default)/documents`;
 
 function parseServiceAccountFromEnv() {
   const raw = (process.env.FIREBASE_SERVICE_ACCOUNT || '').trim();
@@ -63,166 +62,95 @@ function parseServiceAccountFromEnv() {
   };
 }
 
-let db = null;
-let serviceAccount = null;
-
-try {
-  serviceAccount = parseServiceAccountFromEnv();
-  if (serviceAccount) {
-    if (!getApps().length) initializeApp({ credential: cert(serviceAccount) });
-    db = getFirestore();
-    console.log('✅ Initialized Firebase Admin SDK for Firestore maintenance.');
-  } else {
-    console.warn('⚠️ No FIREBASE_SERVICE_ACCOUNT / GCP_SA_KEY secret found; using Firestore REST API mode.');
+function getAuthenticatedDb() {
+  const serviceAccount = parseServiceAccountFromEnv();
+  if (!serviceAccount || !serviceAccount.private_key) {
+    throw new Error(
+      'ไม่พบค่า FIREBASE_SERVICE_ACCOUNT (หรือ GCP_SA_KEY) ใน Environment/GitHub Secrets — กรุณาตั้งค่า JSON ของ Firebase Service Account ใน Settings > Secrets and variables > Actions ก่อนสั่งรัน Backup'
+    );
   }
-} catch (err) {
-  console.warn(`⚠️ Service Account key could not be parsed (${err.message}); falling back to Firestore REST API mode.`);
-  db = null;
+  if (!getApps().length) {
+    initializeApp({ credential: cert(serviceAccount) });
+  }
+  return { db: getFirestore(), projectId: serviceAccount.project_id || FIREBASE_PROJECT_ID };
 }
 
 function jsonSafe(value) {
   if (value === null || value === undefined) return value;
   if (typeof value.toDate === 'function') return value.toDate().toISOString();
   if (Array.isArray(value)) return value.map(jsonSafe);
-  if (typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, jsonSafe(v)]));
+  if (typeof value === 'object') {
+    return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, jsonSafe(v)]));
+  }
   return value;
 }
 
-function decodeRestValue(v) {
-  if (!v || typeof v !== 'object') return v;
-  if ('stringValue' in v) return v.stringValue;
-  if ('booleanValue' in v) return Boolean(v.booleanValue);
-  if ('integerValue' in v) return Number(v.integerValue);
-  if ('doubleValue' in v) return Number(v.doubleValue);
-  if ('timestampValue' in v) return v.timestampValue;
-  if ('nullValue' in v) return null;
-  if ('arrayValue' in v) return (v.arrayValue.values || []).map(decodeRestValue);
-  if ('mapValue' in v) {
-    const out = {};
-    for (const [k, val] of Object.entries(v.mapValue.fields || {})) {
-      out[k] = decodeRestValue(val);
-    }
-    return out;
-  }
-  return v;
-}
-
-function decodeRestFields(fieldsObj) {
-  const out = {};
-  for (const [k, v] of Object.entries(fieldsObj || {})) {
-    out[k] = decodeRestValue(v);
-  }
-  return out;
-}
-
-async function restFetchAllFeeds() {
-  const docs = [];
-  let pageToken = '';
-  while (true) {
-    const url = `${FIRESTORE_BASE}/feeds?pageSize=300${pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : ''}`;
-    const res = await fetch(url);
-    if (!res.ok) {
-      const txt = await res.text();
-      throw new Error(`Firestore REST GET feeds failed (${res.status}): ${txt}`);
-    }
-    const data = await res.json();
-    if (Array.isArray(data.documents)) {
-      for (const doc of data.documents) {
-        const id = doc.name ? doc.name.split('/').pop() : '';
-        docs.push({
-          name: doc.name,
-          id,
-          data: decodeRestFields(doc.fields),
-          history: []
-        });
-      }
-    }
-    if (!data.nextPageToken) break;
-    pageToken = data.nextPageToken;
-  }
-  return docs;
+async function dumpCollection(db, colName) {
+  const snap = await db.collection(colName).get();
+  return snap.docs.map(doc => ({ id: doc.id, data: jsonSafe(doc.data()) }));
 }
 
 async function createBackup() {
-  const records = [];
-  if (db) {
-    const feeds = await db.collection('feeds').get();
-    for (const doc of feeds.docs) {
-      const history = await doc.ref.collection('history').orderBy('savedAt', 'asc').get();
-      records.push({
-        id: doc.id,
-        data: jsonSafe(doc.data()),
-        history: history.docs.map(version => ({ id: version.id, data: jsonSafe(version.data()) }))
-      });
-    }
-  } else {
-    const restDocs = await restFetchAllFeeds();
-    for (const d of restDocs) {
-      records.push({
-        id: d.id,
-        data: d.data,
-        history: d.history
-      });
-    }
+  const { db, projectId } = getAuthenticatedDb();
+  const feedsSnap = await db.collection('feeds').get();
+  const feeds = [];
+  for (const doc of feedsSnap.docs) {
+    const historySnap = await doc.ref.collection('history').orderBy('savedAt', 'asc').get();
+    feeds.push({
+      id: doc.id,
+      data: jsonSafe(doc.data()),
+      history: historySnap.docs.map(v => ({ id: v.id, data: jsonSafe(v.data()) }))
+    });
   }
+
+  const reports = await dumpCollection(db, 'reports');
+  const equipment = await dumpCollection(db, 'equipment');
+  const equipmentLogs = await dumpCollection(db, 'equipment_logs');
 
   const createdAt = new Date().toISOString();
   const payload = {
-    schemaVersion: 1,
-    projectId: serviceAccount?.project_id || FIREBASE_PROJECT_ID,
+    schemaVersion: 2,
+    projectId,
     createdAt,
     retentionDays: RETENTION_DAYS,
-    records
+    counts: {
+      feeds: feeds.length,
+      reports: reports.length,
+      equipment: equipment.length,
+      equipmentLogs: equipmentLogs.length
+    },
+    records: feeds,
+    reports,
+    equipment,
+    equipmentLogs
   };
+
   await mkdir('backup', { recursive: true });
   const filename = `backup/reportmanager-${createdAt.slice(0, 10)}.json`;
   await writeFile(filename, JSON.stringify(payload, null, 2));
-  console.log(`✅ Backed up ${records.length} records to ${filename}`);
+  console.log(`✅ Backed up ${feeds.length} feeds and ${equipment.length} equipment items to ${filename}`);
 }
 
 async function cleanupExpired() {
+  const { db } = getAuthenticatedDb();
   const cutoff = new Date(Date.now() - RETENTION_DAYS * 24 * 60 * 60 * 1000).toISOString();
   let deletedRecords = 0;
-  let deletedHistory = 0;
 
-  if (db) {
-    const feeds = await db.collection('feeds').where('isDeleted', '==', true).get();
-    for (const doc of feeds.docs) {
-      const deletedAt = doc.get('deletedAt');
-      if (typeof deletedAt === 'string' && deletedAt < cutoff) {
-        await db.recursiveDelete(doc.ref);
-        deletedRecords += 1;
-      }
+  const feeds = await db.collection('feeds').where('isDeleted', '==', true).get();
+  for (const doc of feeds.docs) {
+    const deletedAt = doc.get('deletedAt');
+    if (typeof deletedAt === 'string' && deletedAt < cutoff) {
+      await db.recursiveDelete(doc.ref);
+      deletedRecords += 1;
     }
-    const oldHistory = await db.collectionGroup('history').where('savedAt', '<', cutoff).get();
-    const writer = db.bulkWriter();
-    oldHistory.docs.forEach(doc => writer.delete(doc.ref));
-    await writer.close();
-    deletedHistory = oldHistory.size;
-  } else {
-    const restDocs = await restFetchAllFeeds();
-    const toDeleteNames = [];
-    for (const d of restDocs) {
-      if (d.data && d.data.isDeleted === true && typeof d.data.deletedAt === 'string' && d.data.deletedAt < cutoff) {
-        toDeleteNames.push(d.name);
-      }
-    }
-    for (let i = 0; i < toDeleteNames.length; i += 400) {
-      const writes = toDeleteNames.slice(i, i + 400).map(name => ({ delete: name }));
-      const res = await fetch(`${FIRESTORE_BASE}:commit`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ writes })
-      });
-      if (!res.ok) {
-        const txt = await res.text();
-        throw new Error(`Firestore REST delete failed (${res.status}): ${txt}`);
-      }
-    }
-    deletedRecords = toDeleteNames.length;
   }
 
-  console.log(`✅ Purged ${deletedRecords} trash records and ${deletedHistory} history versions older than ${cutoff}`);
+  const oldHistory = await db.collectionGroup('history').where('savedAt', '<', cutoff).get();
+  const writer = db.bulkWriter();
+  oldHistory.docs.forEach(doc => writer.delete(doc.ref));
+  await writer.close();
+
+  console.log(`✅ Purged ${deletedRecords} trash records and ${oldHistory.size} history versions older than ${cutoff}`);
 }
 
 const rawCmd = (process.argv[2] || '').replace(/^--/, '');
@@ -231,7 +159,7 @@ if (rawCmd === 'backup') {
 } else if (rawCmd === 'cleanup') {
   await cleanupExpired();
 } else if (rawCmd === 'check') {
-  console.log('✅ Firestore maintenance check passed.');
+  console.log('✅ Firestore maintenance syntax & module check passed.');
 } else {
   throw new Error('Usage: node scripts/firestore-maintenance.mjs <backup|cleanup|check>');
 }
