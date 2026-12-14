@@ -286,7 +286,7 @@ async function main() {
   if (opts.localFile) {
     console.log(`📂 Reading local .xlsx file: ${opts.localFile}`);
     const buf = await readFile(opts.localFile);
-    parsed = parseScheduleWorkbook(new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength), {
+    parsed = await parseScheduleWorkbook(new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength), {
       fileId: opts.fileId,
       sheetName: opts.sheetName,
       sourceMode: 'local-xlsx',
