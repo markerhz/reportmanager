@@ -497,7 +497,8 @@ export function computeEngineerPeriod(enriched, eng, periodKey) {
   };
 }
 
-export function populateWorkloadDynamicFilters() {
+export function populateWorkloadDynamicFilters(enrichedInput = null) {
+  const enriched = enrichedInput || appState.records.map(enrichRecord);
   const wkSel = document.getElementById("wkWeekDropdown");
   if (wkSel) {
     const wkMap = {};
@@ -509,49 +510,93 @@ export function populateWorkloadDynamicFilters() {
     const curW = appState.wkWeekAnchor ? toISO(appState.wkWeekAnchor) : "";
     if (curW && !wkMap[curW]) wkMap[curW] = 0;
     const sortedW = Object.keys(wkMap).sort();
-    wkSel.innerHTML = sortedW.map(mIso => {
-      const mDt = parseISO(mIso);
-      const sDt = addDaysDate(mDt, 6);
-      return `<option value="${mIso}" ${mIso === curW ? "selected" : ""}>📅 ${thaiShort(mDt)} - ${thaiShort(sDt)} ${sDt.getFullYear()} (${wkMap[mIso]} ฟีด)</option>`;
-    }).join("");
+    wkSel.innerHTML = sortedW.length > 0
+      ? sortedW.map(mIso => {
+          const mDt = parseISO(mIso);
+          const sDt = addDaysDate(mDt, 6);
+          return `<option value="${mIso}" ${mIso === curW ? "selected" : ""}>📅 ${thaiShort(mDt)} - ${thaiShort(sDt)} ${sDt.getFullYear()} (${wkMap[mIso]} ฟีด)</option>`;
+        }).join("")
+      : `<option value="">ยังไม่มีข้อมูลรายสัปดาห์</option>`;
   }
 
   const mSel = document.getElementById("wkDynamicMonthSelect");
   const expMSel = document.getElementById("wkExplorerMonthSelect");
   const monthCounts = {};
-  appState.records.forEach(r => {
-    if (!r.date || r.date.length < 7) return;
-    const ym = r.date.slice(0, 7);
+  enriched.forEach(e => {
+    const ym = /^\d{4}-\d{2}$/.test(e.broadcastMonth) ? e.broadcastMonth : String(e.date || "").slice(0, 7);
+    if (!/^\d{4}-\d{2}$/.test(ym)) return;
     monthCounts[ym] = (monthCounts[ym] || 0) + 1;
   });
   const sortedMonths = Object.keys(monthCounts).sort();
-  const curThaiYm = getCurrentThaiDateISO().slice(0, 7);
-  if (sortedMonths.length > 0 && !monthCounts[appState.selectedMonthValue]) {
-    appState.selectedMonthValue = sortedMonths.includes(curThaiYm) ? curThaiYm : sortedMonths[sortedMonths.length - 1];
+  if (sortedMonths.length > 0) {
+    if (!appState.selectedMonthValue || (!appState.userSelectedMonth && !monthCounts[appState.selectedMonthValue])) {
+      appState.selectedMonthValue = sortedMonths[sortedMonths.length - 1];
+      if (appState.selectedMonth !== "WEEK" && appState.selectedMonth !== "ALL") {
+        appState.selectedMonth = appState.selectedMonthValue;
+      }
+    }
   }
-  const formatYmLabel = (ym) => {
+  const formatYmLabel = ym => {
     const [y, m] = ym.split("-").map(Number);
-    return `${THAI_MONTHS[(m || 1) - 1]} ${y} (${monthCounts[ym] || 0} ฟีด)`;
+    return `${THAI_MONTHS[(m || 1) - 1]} ${y} (${(monthCounts[ym] || 0).toLocaleString()} ฟีด)`;
   };
   if (mSel) {
-    mSel.innerHTML = sortedMonths.map(ym =>
-      `<option value="${ym}" ${ym === appState.selectedMonthValue ? "selected" : ""}>📅 ${formatYmLabel(ym)}</option>`
-    ).join("");
+    if (sortedMonths.length > 0) {
+      const hasCurrent = sortedMonths.includes(appState.selectedMonthValue);
+      const opts = sortedMonths.map(ym =>
+        `<option value="${ym}" ${ym === appState.selectedMonthValue ? "selected" : ""}>📅 ${formatYmLabel(ym)}</option>`
+      );
+      if (appState.selectedMonthValue && !hasCurrent && /^\d{4}-\d{2}$/.test(appState.selectedMonthValue)) {
+        opts.push(`<option value="${escapeHtml(appState.selectedMonthValue)}" selected>📅 ${formatYmLabel(appState.selectedMonthValue)}</option>`);
+      }
+      mSel.innerHTML = opts.join("");
+    } else {
+      mSel.innerHTML = `<option value="">ยังไม่มีข้อมูลรายเดือน</option>`;
+    }
   }
   const mPicker = document.getElementById("wkMonthInputPicker");
   if (mPicker && appState.selectedMonthValue) mPicker.value = appState.selectedMonthValue;
 
   if (expMSel) {
     const prevExp = expMSel.value || "ALL";
-    expMSel.innerHTML = `<option value="ALL">ทุกเดือน (${appState.records.length.toLocaleString()} ฟีด)</option>` +
-      sortedMonths.map(ym => `<option value="${ym}" ${ym === prevExp ? "selected" : ""}>${formatYmLabel(ym)}</option>`).join("");
+    const validPrev = prevExp === "ALL" || sortedMonths.includes(prevExp) ? prevExp : "ALL";
+    expMSel.innerHTML = `<option value="ALL" ${validPrev === "ALL" ? "selected" : ""}>ทุกเดือน (${appState.records.length.toLocaleString()} ฟีด)</option>` +
+      sortedMonths.map(ym => `<option value="${ym}" ${ym === validPrev ? "selected" : ""}>${formatYmLabel(ym)}</option>`).join("");
+  }
+
+  // Dynamically render quick-date buttons from actual active schedule dates
+  const quickWrap = document.getElementById("wkQuickDateBtns");
+  if (quickWrap) {
+    const dayCounts = {};
+    enriched.forEach(e => {
+      if (e.broadcastDate && /^\d{4}-\d{2}-\d{2}$/.test(e.broadcastDate) && e.assign && e.assign.trim() !== "NOC VSS.") {
+        dayCounts[e.broadcastDate] = (dayCounts[e.broadcastDate] || 0) + 1;
+      }
+    });
+    const allDays = Object.keys(dayCounts).sort();
+    if (allDays.length === 0) {
+      quickWrap.innerHTML = "";
+    } else {
+      const latestDay = allDays[allDays.length - 1];
+      const topBusy = Object.entries(dayCounts)
+        .filter(([d]) => d !== latestDay)
+        .sort((a, b) => b[1] - a[1] || b[0].localeCompare(a[0]))
+        .slice(0, 3)
+        .map(([d]) => d);
+      const picks = [...new Set([...topBusy, latestDay])].sort();
+      quickWrap.innerHTML = picks.map(d => {
+        const dt = parseISO(d);
+        const tag = d === latestDay ? "ล่าสุด" : `${dayCounts[d]} ฟีด`;
+        return `<button type="button" class="btn sm wk-quick-date" data-date="${escapeHtml(d)}">${escapeHtml(thaiShort(dt))} (${escapeHtml(tag)})</button>`;
+      }).join("");
+    }
   }
 }
 
 export function renderWorkloadModule() {
   if (!appState.wkWeekAnchor) initWeekAnchors(false);
-  populateWorkloadDynamicFilters();
   const enriched = appState.records.map(enrichRecord);
+  populateWorkloadDynamicFilters(enriched);
 
   if (appState.selectedMonth === "WEEK" && appState.wkWeekAnchor) {
     const endDt = addDaysDate(appState.wkWeekAnchor, 6);
@@ -712,16 +757,15 @@ export function renderWorkloadModule() {
     });
   }
 
-  // Dynamic Multi-Month Trend (automatically includes Aug 2026 .. Nov 2026, Dec 2026, 2027+)
-  const dynamicMonths = [...new Set(enriched.map(e => e.broadcastMonth).filter(m => /^\d{4}-\d{2}$/.test(m)))].sort();
-  const activeMonths = dynamicMonths.length > 0 ? dynamicMonths : ["2026-09", "2026-10", "2026-11"];
+  // 100% Dynamic Multi-Month Trend (derived strictly from actual YYYY-MM months present in loaded schedule data)
+  const activeMonths = [...new Set(enriched.map(e => e.broadcastMonth).filter(m => /^\d{4}-\d{2}$/.test(m)))].sort();
   const formatYmShort = ym => {
     const [y, m] = ym.split("-").map(Number);
     return `${THAI_MONTHS[(m || 1) - 1]} ${y}`;
   };
   const monthSpanText = activeMonths.length > 1
     ? `${formatYmShort(activeMonths[0])} – ${formatYmShort(activeMonths[activeMonths.length - 1])}`
-    : formatYmShort(activeMonths[0]);
+    : (activeMonths.length === 1 ? formatYmShort(activeMonths[0]) : "ยังไม่มีข้อมูลรายเดือน");
 
   const trendChartTitleEl = document.getElementById("wkTrendChartTitle");
   if (trendChartTitleEl) {
@@ -738,7 +782,7 @@ export function renderWorkloadModule() {
       <tr>
         <th>Engineer Name</th>
         ${activeMonths.map(ym => `<th style="text-align:right;">${escapeHtml(formatYmShort(ym))} (ชม.)</th>`).join("")}
-        <th style="text-align:right;">รวมสะสม ${activeMonths.length} เดือน (ชม.)</th>
+        <th style="text-align:right;">รวมสะสม${activeMonths.length > 0 ? ` ${activeMonths.length} เดือน` : ""} (ชม.)</th>
         <th style="text-align:right;">วันทำงานสะสม (วัน)</th>
         <th style="text-align:right;">เฉลี่ยสะสม (ชม./วัน)</th>
       </tr>
@@ -761,85 +805,95 @@ export function renderWorkloadModule() {
     return { eng, perMonth, tot: sAll.totalHrs, days: sAll.activeDays };
   });
 
-  const trendRows = trendData.map(t => `
-    <tr>
-      <td style="font-weight:700;">${escapeHtml(t.eng)}</td>
-      ${activeMonths.map(ym => `<td style="text-align:right; font-family:var(--mono);">${(t.perMonth[ym] || 0).toFixed(1)}</td>`).join("")}
-      <td style="text-align:right; font-family:var(--mono); font-weight:800; color:var(--pass);">${t.tot.toFixed(1)}</td>
-      <td style="text-align:right; font-family:var(--mono);">${t.days}</td>
-      <td style="text-align:right; font-family:var(--mono);">${t.days > 0 ? (t.tot / t.days).toFixed(1) : "0.0"}</td>
-    </tr>
-  `);
-  trendRows.push(`
-    <tr style="background:var(--surface-2); font-weight:800;">
-      <td>Total / Overall</td>
-      ${activeMonths.map(ym => `<td style="text-align:right; font-family:var(--mono);">${(monthSums[ym] || 0).toFixed(1)}</td>`).join("")}
-      <td style="text-align:right; font-family:var(--mono); color:var(--pass);">${allSum.toFixed(1)}</td>
-      <td style="text-align:right; font-family:var(--mono);">${allDaysSum}</td>
-      <td style="text-align:right; font-family:var(--mono);">${allDaysSum > 0 ? (allSum / allDaysSum).toFixed(1) : "0.0"}</td>
-    </tr>
-  `);
-  document.getElementById("wkTrendTableBody").innerHTML = trendRows.join("");
+  if (activeMonths.length === 0) {
+    document.getElementById("wkTrendTableBody").innerHTML = `
+      <tr><td colspan="4" style="text-align:center; padding:20px; color:var(--ink-soft);">ยังไม่มีข้อมูลตารางงาน — กดปุ่ม <strong>🔄 ดึงข้อมูล</strong> เพื่อซิงก์ตารางล่าสุด</td></tr>
+    `;
+    if (appState.charts.workloadTrend) {
+      appState.charts.workloadTrend.destroy();
+      appState.charts.workloadTrend = null;
+    }
+  } else {
+    const trendRows = trendData.map(t => `
+      <tr>
+        <td style="font-weight:700;">${escapeHtml(t.eng)}</td>
+        ${activeMonths.map(ym => `<td style="text-align:right; font-family:var(--mono);">${(t.perMonth[ym] || 0).toFixed(1)}</td>`).join("")}
+        <td style="text-align:right; font-family:var(--mono); font-weight:800; color:var(--pass);">${t.tot.toFixed(1)}</td>
+        <td style="text-align:right; font-family:var(--mono);">${t.days}</td>
+        <td style="text-align:right; font-family:var(--mono);">${t.days > 0 ? (t.tot / t.days).toFixed(1) : "0.0"}</td>
+      </tr>
+    `);
+    trendRows.push(`
+      <tr style="background:var(--surface-2); font-weight:800;">
+        <td>Total / Overall</td>
+        ${activeMonths.map(ym => `<td style="text-align:right; font-family:var(--mono);">${(monthSums[ym] || 0).toFixed(1)}</td>`).join("")}
+        <td style="text-align:right; font-family:var(--mono); color:var(--pass);">${allSum.toFixed(1)}</td>
+        <td style="text-align:right; font-family:var(--mono);">${allDaysSum}</td>
+        <td style="text-align:right; font-family:var(--mono);">${allDaysSum > 0 ? (allSum / allDaysSum).toFixed(1) : "0.0"}</td>
+      </tr>
+    `);
+    document.getElementById("wkTrendTableBody").innerHTML = trendRows.join("");
 
-  if (typeof Chart !== "undefined") {
-    const ctxT = document.getElementById("chartWorkloadTrend").getContext("2d");
-    if (appState.charts.workloadTrend) appState.charts.workloadTrend.destroy();
-    const isDarkWkT = document.documentElement.classList.contains("theme-dark");
-    const gridColorWkT = isDarkWkT ? "rgba(255,255,255,0.06)" : "rgba(15,23,42,0.06)";
-    const tickColorWkT = isDarkWkT ? "#94A3B8" : "#64748B";
-    const monthPalette = ["#06B6D4", "#10B981", "#2563EB", "#F59E0B", "#8B5CF6", "#EC4899", "#F97316", "#14B8A6"];
+    if (typeof Chart !== "undefined") {
+      const ctxT = document.getElementById("chartWorkloadTrend").getContext("2d");
+      if (appState.charts.workloadTrend) appState.charts.workloadTrend.destroy();
+      const isDarkWkT = document.documentElement.classList.contains("theme-dark");
+      const gridColorWkT = isDarkWkT ? "rgba(255,255,255,0.06)" : "rgba(15,23,42,0.06)";
+      const tickColorWkT = isDarkWkT ? "#94A3B8" : "#64748B";
+      const monthPalette = ["#06B6D4", "#10B981", "#2563EB", "#F59E0B", "#8B5CF6", "#EC4899", "#F97316", "#14B8A6", "#6366F1", "#84CC16", "#0EA5E9", "#EF4444"];
 
-    appState.charts.workloadTrend = new Chart(ctxT, {
-      type: "bar",
-      data: {
-        labels: ENGINEERS,
-        datasets: activeMonths.map((ym, idx) => ({
-          label: formatYmShort(ym),
-          data: trendData.map(x => x.perMonth[ym] || 0),
-          backgroundColor: monthPalette[idx % monthPalette.length],
-          borderRadius: 6
-        }))
-      },
-      options: {
-        responsive: true,
-        maintainAspectRatio: false,
-        plugins: {
-          legend: {
-            position: "top",
-            align: "end",
-            labels: {
-              boxWidth: 10,
-              boxHeight: 10,
-              usePointStyle: true,
-              pointStyle: "circle",
-              color: tickColorWkT,
-              font: { family: "'Inter', sans-serif", size: 12, weight: 600 }
+      appState.charts.workloadTrend = new Chart(ctxT, {
+        type: "bar",
+        data: {
+          labels: ENGINEERS,
+          datasets: activeMonths.map((ym, idx) => ({
+            label: formatYmShort(ym),
+            data: trendData.map(x => x.perMonth[ym] || 0),
+            backgroundColor: monthPalette[idx % monthPalette.length],
+            borderRadius: 6
+          }))
+        },
+        options: {
+          responsive: true,
+          maintainAspectRatio: false,
+          plugins: {
+            legend: {
+              position: "top",
+              align: "end",
+              labels: {
+                boxWidth: 10,
+                boxHeight: 10,
+                usePointStyle: true,
+                pointStyle: "circle",
+                color: tickColorWkT,
+                font: { family: "'Inter', sans-serif", size: 12, weight: 600 }
+              }
+            },
+            tooltip: {
+              backgroundColor: isDarkWkT ? "rgba(17,24,39,0.95)" : "rgba(255,255,255,0.95)",
+              titleColor: isDarkWkT ? "#F8FAFC" : "#0F172A",
+              bodyColor: isDarkWkT ? "#CBD5E1" : "#334155",
+              borderColor: isDarkWkT ? "rgba(255,255,255,0.12)" : "rgba(15,23,42,0.1)",
+              borderWidth: 1,
+              padding: 12,
+              boxPadding: 6,
+              cornerRadius: 10
             }
           },
-          tooltip: {
-            backgroundColor: isDarkWkT ? "rgba(17,24,39,0.95)" : "rgba(255,255,255,0.95)",
-            titleColor: isDarkWkT ? "#F8FAFC" : "#0F172A",
-            bodyColor: isDarkWkT ? "#CBD5E1" : "#334155",
-            borderColor: isDarkWkT ? "rgba(255,255,255,0.12)" : "rgba(15,23,42,0.1)",
-            borderWidth: 1,
-            padding: 12,
-            boxPadding: 6,
-            cornerRadius: 10
-          }
-        },
-        scales: {
-          x: {
-            grid: { color: gridColorWkT, drawBorder: false },
-            ticks: { color: tickColorWkT, font: { family: "'Inter', sans-serif", size: 11 } }
-          },
-          y: {
-            beginAtZero: true,
-            grid: { color: gridColorWkT, drawBorder: false },
-            ticks: { color: tickColorWkT, font: { family: "'JetBrains Mono', monospace", size: 11 } }
+          scales: {
+            x: {
+              grid: { color: gridColorWkT, drawBorder: false },
+              ticks: { color: tickColorWkT, font: { family: "'Inter', sans-serif", size: 11 } }
+            },
+            y: {
+              beginAtZero: true,
+              grid: { color: gridColorWkT, drawBorder: false },
+              ticks: { color: tickColorWkT, font: { family: "'JetBrains Mono', monospace", size: 11 } }
+            }
           }
         }
-      }
-    });
+      });
+    }
   }
 
   renderDailyShiftSubTabs(enriched);
@@ -1024,8 +1078,11 @@ export function exportWorkloadExcel() {
     return;
   }
   const enriched = appState.records.map(enrichRecord);
-  const dynamicMonths = [...new Set(enriched.map(e => e.broadcastMonth).filter(m => /^\d{4}-\d{2}$/.test(m)))].sort();
-  const activeMonths = dynamicMonths.length > 0 ? dynamicMonths : ["2026-09", "2026-10", "2026-11"];
+  const activeMonths = [...new Set(enriched.map(e => e.broadcastMonth).filter(m => /^\d{4}-\d{2}$/.test(m)))].sort();
+  if (activeMonths.length === 0) {
+    showToast("⚠️ ยังไม่มีข้อมูลตารางงานสำหรับส่งออก Excel", true);
+    return;
+  }
 
   const rows = ENGINEERS.map(eng => {
     const row = { "Engineer Name": eng };
@@ -1454,7 +1511,7 @@ export function formatOffsetLabel(offsetMins) {
 }
 
 export function zonedWallTimeToEpoch(isoDateStr, hmStr, sourceZone) {
-  const [y, m, d] = (isoDateStr || "2026-11-09").split("-").map(Number);
+  const [y, m, d] = (isoDateStr || getCurrentThaiDateISO()).split("-").map(Number);
   const [hh, mm] = (hmStr || "20:00").split(":").map(Number);
   const approxUtc = new Date(Date.UTC(y, (m || 1) - 1, d || 1, hh || 0, mm || 0, 0));
   const offset1 = getZoneOffsetMinutes(approxUtc, sourceZone);

@@ -6,9 +6,12 @@
   "scripts": {
     "backup": "node scripts/firestore-maintenance.mjs backup",
     "cleanup": "node scripts/firestore-maintenance.mjs cleanup",
-    "check": "node scripts/firestore-maintenance.mjs check"
+    "check": "node scripts/firestore-maintenance.mjs check",
+    "sync": "node scripts/sync-sheets.mjs",
+    "sync:dry-run": "node scripts/sync-sheets.mjs --dry-run"
   },
   "dependencies": {
-    "firebase-admin": "^13.4.0"
+    "firebase-admin": "^13.4.0",
+    "xlsx": "^0.18.5"
   }
 }

@@ -875,3 +875,51 @@ input:focus, select:focus, textarea:focus { outline: 2px solid var(--blue); bord
   background: linear-gradient(90deg, var(--blue), var(--pass));
   transition: width 0.2s ease;
 }
+.sync-error-banner {
+  display: none;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 14px 18px;
+  margin-bottom: 16px;
+  border-radius: var(--radius-sm);
+  background: var(--fix-bg);
+  border: 1.5px solid rgba(239, 68, 68, 0.45);
+  color: var(--fix);
+  box-shadow: var(--shadow);
+}
+.sync-error-banner.visible {
+  display: flex;
+}
+.sync-error-banner-body {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  flex: 1;
+}
+.sync-error-banner-title {
+  font-weight: 800;
+  font-size: 13.5px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.sync-error-banner-detail {
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--ink);
+  font-family: var(--mono);
+  word-break: break-word;
+}
+.sync-error-banner-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+.sync-pill.error {
+  background: var(--fix-bg);
+  color: var(--fix);
+  border-color: rgba(239, 68, 68, 0.45);
+}

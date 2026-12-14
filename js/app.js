@@ -12,6 +12,8 @@ import {
   addDaysDate,
   addDays,
   getChannelLabel,
+  getAvailableMonths,
+  getCurrentThaiDateISO,
   initData,
   saveLocal,
   splitRecords
@@ -45,7 +47,8 @@ import {
   switchSyncPreviewTab,
   refreshPreviewDeltaHint,
   uploadRecordsToFirestore,
-  executeClearDatabase
+  executeClearDatabase,
+  hideSyncErrorBanner
 } from "./sync.js";
 
 window.addEventListener("DOMContentLoaded", () => {
@@ -134,8 +137,10 @@ window.addEventListener("DOMContentLoaded", () => {
 
   document.getElementById("topAuthBtn").addEventListener("click", openLoginGate);
 
-  // Sync Preview & Validation Modal Controls
+  // Sync Preview & Validation Modal Controls + Sync Error Banner Controls
   document.getElementById("syncAllSportsBtn").addEventListener("click", startSyncWithPreview);
+  document.getElementById("syncErrorRetryBtn")?.addEventListener("click", startSyncWithPreview);
+  document.getElementById("syncErrorDismissBtn")?.addEventListener("click", hideSyncErrorBanner);
   document.getElementById("closeSyncPreviewBtn").addEventListener("click", closeSyncPreviewModal);
   document.getElementById("cancelSyncPreviewBtn").addEventListener("click", closeSyncPreviewModal);
   document.getElementById("confirmSyncPreviewBtn").addEventListener("click", confirmSyncFromPreview);
@@ -212,12 +217,14 @@ window.addEventListener("DOMContentLoaded", () => {
   });
 
   document.getElementById("weekPrev").addEventListener("click", () => {
+    appState.userSelectedWeek = true;
     appState.weekAnchor = addDaysDate(appState.weekAnchor, -7);
     document.getElementById("weekDatePicker").value = toISO(appState.weekAnchor);
     updateDashboard();
   });
 
   document.getElementById("weekNext").addEventListener("click", () => {
+    appState.userSelectedWeek = true;
     appState.weekAnchor = addDaysDate(appState.weekAnchor, 7);
     document.getElementById("weekDatePicker").value = toISO(appState.weekAnchor);
     updateDashboard();
@@ -225,13 +232,20 @@ window.addEventListener("DOMContentLoaded", () => {
 
   document.getElementById("weekDatePicker").addEventListener("change", e => {
     if (e.target.value) {
+      appState.userSelectedWeek = true;
       appState.weekAnchor = startOfWeek(parseISO(e.target.value));
       updateDashboard();
     }
   });
 
-  document.getElementById("rangeStart").addEventListener("change", updateDashboard);
-  document.getElementById("rangeEnd").addEventListener("change", updateDashboard);
+  document.getElementById("rangeStart").addEventListener("change", e => {
+    e.target.dataset.userSet = "true";
+    updateDashboard();
+  });
+  document.getElementById("rangeEnd").addEventListener("change", e => {
+    e.target.dataset.userSet = "true";
+    updateDashboard();
+  });
   document.getElementById("chartDateTypeSelect").addEventListener("change", updateDashboard);
   document.getElementById("chartChannelTypeSelect").addEventListener("change", updateDashboard);
 
@@ -299,24 +313,30 @@ window.addEventListener("DOMContentLoaded", () => {
       } else if (mode === "ALL") {
         appState.selectedMonth = "ALL";
       } else {
-        appState.selectedMonth = appState.selectedMonthValue || "2026-10";
+        const availMonths = getAvailableMonths(appState.records);
+        const latestYm = availMonths.length > 0 ? availMonths[availMonths.length - 1] : getCurrentThaiDateISO().slice(0, 7);
+        appState.selectedMonthValue = appState.selectedMonthValue || latestYm;
+        appState.selectedMonth = appState.selectedMonthValue;
       }
       renderWorkloadModule();
     });
   });
 
   document.getElementById("wkWeekPrev").addEventListener("click", () => {
+    appState.userSelectedWkWeek = true;
     appState.wkWeekAnchor = addDaysDate(appState.wkWeekAnchor, -7);
     renderWorkloadModule();
   });
 
   document.getElementById("wkWeekNext").addEventListener("click", () => {
+    appState.userSelectedWkWeek = true;
     appState.wkWeekAnchor = addDaysDate(appState.wkWeekAnchor, 7);
     renderWorkloadModule();
   });
 
   document.getElementById("wkWeekDropdown")?.addEventListener("change", e => {
     if (e.target.value) {
+      appState.userSelectedWkWeek = true;
       appState.wkWeekAnchor = startOfWeek(parseISO(e.target.value));
       renderWorkloadModule();
     }
@@ -324,6 +344,7 @@ window.addEventListener("DOMContentLoaded", () => {
 
   document.getElementById("wkWeekDatePicker")?.addEventListener("change", e => {
     if (e.target.value) {
+      appState.userSelectedWkWeek = true;
       appState.wkWeekAnchor = startOfWeek(parseISO(e.target.value));
       renderWorkloadModule();
     }
@@ -331,6 +352,7 @@ window.addEventListener("DOMContentLoaded", () => {
 
   document.getElementById("wkDynamicMonthSelect")?.addEventListener("change", e => {
     if (e.target.value) {
+      appState.userSelectedMonth = true;
       appState.selectedMonthValue = e.target.value;
       appState.selectedMonth = appState.selectedMonthValue;
       const mp = document.getElementById("wkMonthInputPicker");
@@ -341,6 +363,7 @@ window.addEventListener("DOMContentLoaded", () => {
 
   document.getElementById("wkMonthInputPicker")?.addEventListener("change", e => {
     if (e.target.value) {
+      appState.userSelectedMonth = true;
       appState.selectedMonthValue = e.target.value;
       appState.selectedMonth = appState.selectedMonthValue;
       renderWorkloadModule();
@@ -372,12 +395,15 @@ window.addEventListener("DOMContentLoaded", () => {
     wkDateInput.dataset.userSet = "true";
     renderDailyShiftSubTabs(appState.records.map(enrichRecord));
   });
-  document.querySelectorAll(".wk-quick-date").forEach(btn => {
-    btn.addEventListener("click", () => {
-      wkDateInput.value = btn.dataset.date;
-      wkDateInput.dataset.userSet = "true";
-      renderDailyShiftSubTabs(appState.records.map(enrichRecord));
-    });
+  document.getElementById("wkQuickDateBtns")?.addEventListener("click", e => {
+    const btn = e.target.closest(".wk-quick-date");
+    if (!btn || !btn.dataset.date) return;
+    wkDateInput.value = btn.dataset.date;
+    wkDateInput.dataset.userSet = "true";
+    renderDailyShiftSubTabs(appState.records.map(enrichRecord));
+  });
+  document.getElementById("f_date")?.addEventListener("change", e => {
+    e.target.dataset.userSet = "true";
   });
 
   document.getElementById("wkExplorerEngSelect").addEventListener("change", () => renderExplorerTable(appState.records.map(enrichRecord)));
@@ -634,7 +660,7 @@ window.addEventListener("DOMContentLoaded", () => {
         if (cols.length >= 3) {
           const norm = normalizeRecord({
             id: `bulk_${Date.now()}_${i}`,
-            date: (cols[0] || "2026-10-24").trim(),
+            date: (cols[0] || getCurrentThaiDateISO()).trim(),
             name: (cols[1] || "THAI LEAGUE 1").trim(),
             feed: (cols[2] || "").trim(),
             channel: (cols[3] || "PLAY SPORTS 1").trim(),
@@ -680,29 +706,39 @@ window.addEventListener("DOMContentLoaded", () => {
     });
   });
   document.getElementById("reportWeekPrev").addEventListener("click", () => {
+    appState.userSelectedReportWeek = true;
     appState.reportWeekAnchor = addDaysDate(appState.reportWeekAnchor, -7);
     renderReport();
   });
   document.getElementById("reportWeekNext").addEventListener("click", () => {
+    appState.userSelectedReportWeek = true;
     appState.reportWeekAnchor = addDaysDate(appState.reportWeekAnchor, 7);
     renderReport();
   });
   document.getElementById("reportWeekSelect")?.addEventListener("change", e => {
     if (e.target.value) {
+      appState.userSelectedReportWeek = true;
       appState.reportWeekAnchor = startOfWeek(parseISO(e.target.value));
       renderReport();
     }
   });
   document.getElementById("reportWeekDatePicker")?.addEventListener("change", e => {
     if (e.target.value) {
+      appState.userSelectedReportWeek = true;
       appState.reportWeekAnchor = startOfWeek(parseISO(e.target.value));
       renderReport();
     }
   });
 
   document.getElementById("reportApplyBtn").addEventListener("click", renderReport);
-  document.getElementById("reportFrom")?.addEventListener("change", renderReport);
-  document.getElementById("reportTo")?.addEventListener("change", renderReport);
+  document.getElementById("reportFrom")?.addEventListener("change", e => {
+    e.target.dataset.userSet = "true";
+    renderReport();
+  });
+  document.getElementById("reportTo")?.addEventListener("change", e => {
+    e.target.dataset.userSet = "true";
+    renderReport();
+  });
   document.getElementById("reportCopyTextBtn")?.addEventListener("click", copyShiftReportSummary);
   document.getElementById("reportPrintBtn").addEventListener("click", () => window.print());
 });

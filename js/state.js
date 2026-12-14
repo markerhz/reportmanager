@@ -1,6 +1,6 @@
 /* ===== APPLICATION STATE, CONSTANTS & UNIVERSAL NORMALIZATION ===== */
 
-import { EMBEDDED_FEEDS, EMBEDDED_CHANNEL_LOOKUP } from "./embedded-feeds.js";
+import { EMBEDDED_CHANNEL_LOOKUP } from "./embedded-feeds.js";
 
 export const ENGINEERS = [
   "Kamol K.", "Tananchai T.", "Sippawit W.", "Chirayut S.", "Taskeen J.",
@@ -28,6 +28,7 @@ export const appState = {
   isSyncingBatch: false,
   unsubscribeSnapshot: null,
   firestoreSnapshotMap: new Map(),
+  remoteSyncedDocIds: new Set(),
 
   allRecords: [],
   records: [],
@@ -40,15 +41,21 @@ export const appState = {
   selectedPeriod: "week",
   weekAnchor: null,
   weekAnchorAutoSet: false,
+  userSelectedWeek: false,
 
   selectedMonth: "WEEK",
-  selectedMonthValue: "2026-10",
+  selectedMonthValue: "",
   wkWeekAnchor: null,
+  userSelectedWkWeek: false,
+  userSelectedMonth: false,
   wkSportGroupBy: "channel",
 
   reportPeriod: "week",
   reportWeekAnchor: null,
   reportWeekAnchorAutoSet: false,
+  userSelectedReportWeek: false,
+
+  lastSyncError: null,
 
   charts: {
     byDate: null,
@@ -217,7 +224,17 @@ export function normalizeRecord(r, idx) {
   if (!r || typeof r !== "object") return null;
   const isoDate = normalizeDateISO(r.date, r.rawDate);
   const assignStr = String(r.assign ?? "").trim();
-  if (!isoDate || isoDate.startsWith("1900") || !assignStr || assignStr.toLowerCase() === "assign" || assignStr === "#N/A") {
+  const assignLower = assignStr.toLowerCase();
+  const yearNum = isoDate ? Number(isoDate.slice(0, 4)) : 0;
+  if (
+    !isoDate ||
+    !Number.isFinite(yearNum) ||
+    yearNum < 2020 ||
+    !assignStr ||
+    assignLower === "assign" ||
+    assignLower === "false" ||
+    assignStr === "#N/A"
+  ) {
     return null;
   }
 
@@ -239,12 +256,17 @@ export function normalizeRecord(r, idx) {
   let mediaStr = String(r.mediaId ?? "").trim();
   if (mediaStr === "#N/A") mediaStr = "NA";
 
-  const cleanId = String(r.id || `xlsx_${idx || 0}_${isoDate}`).replace(/[^a-zA-Z0-9_-]/g, "_");
+  const rawId = r.docId || r.id || (Number.isInteger(r.excelRow) ? `xlsx_${r.excelRow}_${isoDate}` : `local_${idx || 0}_${isoDate}`);
+  const cleanId = String(rawId).replace(/[^a-zA-Z0-9_-]/g, "_");
   const validStatuses = ["Pass", "Fix", "Issue", "Wait", "Pending"];
   const statusStr = validStatuses.includes(r.status) ? r.status : "Pass";
 
+  const excelRowNum = Number.isInteger(r.excelRow) ? r.excelRow : (Number.isFinite(Number(r.excelRow)) && Number(r.excelRow) > 0 ? Number(r.excelRow) : null);
+
   return {
     id: cleanId,
+    docId: cleanId,
+    ...(excelRowNum ? { excelRow: excelRowNum } : {}),
     date: isoDate,
     start: startStr,
     end: endStr,
@@ -254,8 +276,10 @@ export function normalizeRecord(r, idx) {
     mediaId: mediaStr,
     assign: assignStr,
     status: statusStr,
+    ...(r.sheetStatus !== undefined ? { sheetStatus: String(r.sheetStatus ?? "").trim() } : {}),
     note: String(r.note ?? "").trim(),
     isDeleted: Boolean(r.isDeleted || r.isTrash),
+    ...(r.source ? { source: String(r.source) } : {}),
     ...(r.deletedAt ? { deletedAt: String(r.deletedAt) } : {}),
     ...(r.updatedAt ? { updatedAt: String(r.updatedAt) } : {}),
     ...(r.updatedBy ? { updatedBy: String(r.updatedBy) } : {})
@@ -263,9 +287,38 @@ export function normalizeRecord(r, idx) {
 }
 
 export function parseISO(s) {
-  const iso = normalizeDateISO(s);
-  const parts = String(iso || "2026-10-19").split("-").map(Number);
+  const iso = normalizeDateISO(s) || getCurrentThaiDateISO();
+  const parts = String(iso).split("-").map(Number);
   return new Date(parts[0], parts[1] - 1, parts[2]);
+}
+
+export function getAvailableMonths(records = appState.records) {
+  const monthSet = new Set();
+  (records || []).forEach(r => {
+    const ym = String(r?.date || "").slice(0, 7);
+    if (/^\d{4}-\d{2}$/.test(ym)) monthSet.add(ym);
+  });
+  return [...monthSet].sort();
+}
+
+export function getLatestDataDate(records = appState.records) {
+  let latest = "";
+  (records || []).forEach(r => {
+    if (r?.date && /^\d{4}-\d{2}-\d{2}$/.test(r.date) && r.date > latest) {
+      latest = r.date;
+    }
+  });
+  return latest;
+}
+
+export function getEarliestDataDate(records = appState.records) {
+  let earliest = "";
+  (records || []).forEach(r => {
+    if (r?.date && /^\d{4}-\d{2}-\d{2}$/.test(r.date) && (!earliest || r.date < earliest)) {
+      earliest = r.date;
+    }
+  });
+  return earliest;
 }
 
 export function startOfWeek(date) {
@@ -325,12 +378,27 @@ export function getCurrentThaiDateISO() {
   return new Date().toISOString().slice(0, 10);
 }
 
-export function initWeekAnchors(forceReset) {
+export function initWeekAnchors(forceReset = false) {
   const todayIso = getCurrentThaiDateISO();
-  const currentMonday = startOfWeek(parseISO(todayIso));
-  if (!appState.weekAnchor || forceReset) appState.weekAnchor = new Date(currentMonday);
-  if (!appState.wkWeekAnchor || forceReset) appState.wkWeekAnchor = new Date(currentMonday);
-  if (!appState.reportWeekAnchor || forceReset) appState.reportWeekAnchor = new Date(currentMonday);
+  const latestDataIso = getLatestDataDate(appState.records);
+  const earliestDataIso = getEarliestDataDate(appState.records);
+  const availableMonths = getAvailableMonths(appState.records);
+
+  const anchorDateIso = latestDataIso || todayIso;
+  const targetMonday = startOfWeek(parseISO(anchorDateIso));
+  const targetYm = availableMonths.length > 0
+    ? availableMonths[availableMonths.length - 1]
+    : anchorDateIso.slice(0, 7);
+
+  if (!appState.weekAnchor || (forceReset && !appState.userSelectedWeek) || (!appState.userSelectedWeek && latestDataIso)) {
+    appState.weekAnchor = new Date(targetMonday);
+  }
+  if (!appState.wkWeekAnchor || (forceReset && !appState.userSelectedWkWeek) || (!appState.userSelectedWkWeek && latestDataIso)) {
+    appState.wkWeekAnchor = new Date(targetMonday);
+  }
+  if (!appState.reportWeekAnchor || (forceReset && !appState.userSelectedReportWeek) || (!appState.userSelectedReportWeek && latestDataIso)) {
+    appState.reportWeekAnchor = new Date(targetMonday);
+  }
   appState.weekAnchorAutoSet = true;
   appState.reportWeekAnchorAutoSet = true;
 
@@ -341,20 +409,39 @@ export function initWeekAnchors(forceReset) {
   const wkDp = document.getElementById("wkWeekDatePicker");
   if (wkDp && appState.wkWeekAnchor) wkDp.value = toISO(appState.wkWeekAnchor);
 
-  const curYm = todayIso.slice(0, 7);
-  appState.selectedMonthValue = curYm;
+  if (!appState.selectedMonthValue || (forceReset && !appState.userSelectedMonth) || (!appState.userSelectedMonth && availableMonths.length > 0)) {
+    appState.selectedMonthValue = targetYm;
+    if (appState.selectedMonth !== "WEEK" && appState.selectedMonth !== "ALL") {
+      appState.selectedMonth = targetYm;
+    }
+  }
+  const mPicker = document.getElementById("wkMonthInputPicker");
+  if (mPicker && appState.selectedMonthValue) mPicker.value = appState.selectedMonthValue;
+
+  const rangeStartEl = document.getElementById("rangeStart");
+  const rangeEndEl = document.getElementById("rangeEnd");
+  if (rangeStartEl && rangeEndEl && (!rangeStartEl.dataset.userSet || forceReset)) {
+    rangeStartEl.value = earliestDataIso || toISO(targetMonday);
+    rangeEndEl.value = latestDataIso || toISO(addDaysDate(targetMonday, 6));
+  }
+
   const wkDailyIn = document.getElementById("wkDailyDateInput");
-  if (wkDailyIn && (!wkDailyIn.dataset.userSet || forceReset)) {
-    wkDailyIn.value = todayIso;
+  if (wkDailyIn) {
+    if (earliestDataIso) wkDailyIn.min = earliestDataIso;
+    else wkDailyIn.removeAttribute("min");
     wkDailyIn.removeAttribute("max");
+    if (!wkDailyIn.dataset.userSet || forceReset) {
+      wkDailyIn.value = anchorDateIso;
+    }
   }
   const fDateIn = document.getElementById("f_date");
   if (fDateIn && !fDateIn.dataset.userSet) fDateIn.value = todayIso;
   const repFrom = document.getElementById("reportFrom");
   const repTo = document.getElementById("reportTo");
-  if (repFrom && repTo && !repFrom.dataset.userSet) {
-    repFrom.value = toISO(currentMonday);
-    repTo.value = toISO(addDaysDate(currentMonday, 6));
+  if (repFrom && repTo && (!repFrom.dataset.userSet || forceReset)) {
+    const repMon = appState.reportWeekAnchor || targetMonday;
+    repFrom.value = toISO(repMon);
+    repTo.value = toISO(addDaysDate(repMon, 6));
   }
 }
 
@@ -395,7 +482,13 @@ export function splitRecords() {
 
 export function initData() {
   try {
-    ["aisplay_feeds_v2", "reportmanager_records_v3", "reportmanager_xlsx_1zqM_v4", "reportmanager_xlsx_1zqM_v5"].forEach(k => {
+    [
+      "aisplay_feeds_v2",
+      "reportmanager_records_v3",
+      "reportmanager_xlsx_1zqM_v4",
+      "reportmanager_xlsx_1zqM_v5",
+      "reportmanager_xlsx_1zqM_v6"
+    ].forEach(k => {
       localStorage.removeItem(k);
     });
   } catch (e) {}
@@ -407,7 +500,7 @@ export function initData() {
       initWeekAnchors(true);
       return;
     }
-    const saved = localStorage.getItem(LS_CACHE_KEY) || localStorage.getItem("reportmanager_xlsx_1zqM_v6");
+    const saved = localStorage.getItem(LS_CACHE_KEY);
     if (saved) {
       const parsed = JSON.parse(saved);
       if (Array.isArray(parsed)) {
@@ -419,7 +512,8 @@ export function initData() {
     }
   } catch (e) {}
 
-  appState.allRecords = EMBEDDED_FEEDS.map((x, idx) => normalizeRecord(x, idx)).filter(Boolean);
+  // No silent fallback to stale EMBEDDED_FEEDS: start empty honestly until Firestore snapshot or live /api/sync-schedule populates real data.
+  appState.allRecords = [];
   splitRecords();
   initWeekAnchors(true);
 }

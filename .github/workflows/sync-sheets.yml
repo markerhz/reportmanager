@@ -1,0 +1,63 @@
+name: Sync Google Drive Schedule to Firestore
+
+on:
+  schedule:
+    # Run every 4 hours (UTC) to keep Firestore feeds in sync with Google Drive .xlsx
+    - cron: '0 */4 * * *'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'ทดสอบดึงและตรวจสอบไฟล์ .xlsx เท่านั้น (ไม่เขียนลง Firestore)'
+        required: false
+        default: false
+        type: boolean
+      force_full:
+        description: 'เขียนทับข้อมูลทั้งหมดแทน Delta Sync'
+        required: false
+        default: false
+        type: boolean
+      file_id:
+        description: 'Google Drive File ID (เว้นว่างเพื่อใช้ค่าเริ่มต้น)'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sync-sheets-firestore
+  cancel-in-progress: false
+
+jobs:
+  sync-schedule:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install Dependencies
+        run: npm install
+
+      - name: Sync Google Drive .xlsx to Firestore
+        run: |
+          ARGS=""
+          if [ "${{ inputs.dry_run }}" = "true" ]; then
+            ARGS="$ARGS --dry-run"
+          fi
+          if [ "${{ inputs.force_full }}" = "true" ]; then
+            ARGS="$ARGS --force-full"
+          fi
+          node scripts/sync-sheets.mjs $ARGS
+        env:
+          FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
+          GCP_SA_KEY: ${{ secrets.GCP_SA_KEY }}
+          SA_KEY_2: ${{ secrets.SA_KEY_2 }}
+          GOOGLE_DRIVE_FILE_ID: ${{ inputs.file_id || vars.GOOGLE_DRIVE_FILE_ID || '' }}
+          SYNC_ACTOR: github-actions-sync

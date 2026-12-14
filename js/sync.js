@@ -1,14 +1,11 @@
-/* ===== GOOGLE SHEETS (.XLSX / GVIZ) FETCH, VALIDATION PREVIEW & FIRESTORE SYNC ===== */
+/* ===== SERVER-SIDE SCHEDULE SYNC (/api/sync-schedule), VALIDATION PREVIEW & FIRESTORE SYNC ===== */
 
-import { db, SHEET_ID, formatFirebaseError } from "./firebase-config.js";
+import { db, formatFirebaseError } from "./firebase-config.js";
 import {
   appState,
-  KNOWN_ASSIGNEES,
   LS_CACHE_KEY,
   LS_CLEARED_KEY,
   showToast,
-  normalizeDateISO,
-  normalizeTimeHHMM,
   normalizeRecord,
   escapeHtml,
   getChannelLabel,
@@ -18,6 +15,8 @@ import {
 } from "./state.js";
 import { refreshAllViews } from "./schedule.js";
 
+export const SYNC_API_ENDPOINT = "/api/sync-schedule";
+
 let pendingPreviewState = null;
 
 function sanitizeForFirestore(obj) {
@@ -26,6 +25,43 @@ function sanitizeForFirestore(obj) {
     if (v !== undefined) clean[k] = v;
   });
   return clean;
+}
+
+export function isSyncedSheetDoc(doc) {
+  if (!doc) return false;
+  const id = String(doc.id || doc.docId || "");
+  return id.startsWith("xlsx_") || doc.source === "google-drive-xlsx";
+}
+
+/* ===== 0. PROMINENT SYNC ERROR BANNER ===== */
+export function showSyncErrorBanner(title, detail) {
+  appState.lastSyncError = { title, detail, at: new Date().toISOString() };
+  const banner = document.getElementById("syncErrorBanner");
+  const titleEl = document.getElementById("syncErrorTitle");
+  const detailEl = document.getElementById("syncErrorDetail");
+  if (titleEl) titleEl.textContent = title || "ซิงก์ตารางงานไม่สำเร็จ";
+  if (detailEl) detailEl.textContent = detail || "ไม่ทราบสาเหตุ";
+  if (banner) {
+    banner.classList.add("visible");
+  }
+  const badge = document.getElementById("syncStatusBadge");
+  if (badge) {
+    badge.classList.add("error");
+    badge.classList.remove("empty");
+    badge.textContent = "⚠️ ซิงก์ข้อมูลไม่สำเร็จ — คลิกดูรายละเอียดด้านบน";
+  }
+}
+
+export function hideSyncErrorBanner() {
+  appState.lastSyncError = null;
+  const banner = document.getElementById("syncErrorBanner");
+  if (banner) {
+    banner.classList.remove("visible");
+  }
+  const badge = document.getElementById("syncStatusBadge");
+  if (badge) {
+    badge.classList.remove("error");
+  }
 }
 
 /* ===== 1. REAL-TIME FIRESTORE LISTENER ===== */
@@ -38,8 +74,19 @@ export function startListeningFirestore() {
   appState.unsubscribeSnapshot = db.collection("feeds").onSnapshot(
     snapshot => {
       if (appState.isSyncingBatch) return;
+      // Track ALL raw remote synced doc IDs BEFORE normalizeRecord so corrupted/un-normalized
+      // xlsx_* docs in Firestore (e.g., 1900-01-00 or assign="FALSE") are never orphaned during stale cleanup.
+      const rawSyncedIds = new Set();
+      snapshot.docs.forEach(d => {
+        const rawData = d.data() || {};
+        if (isSyncedSheetDoc({ id: d.id, source: rawData.source })) {
+          rawSyncedIds.add(d.id);
+        }
+      });
+      appState.remoteSyncedDocIds = rawSyncedIds;
+
       const docs = snapshot.docs
-        .map((d, i) => normalizeRecord({ id: d.id, ...d.data() }, i))
+        .map((d, i) => normalizeRecord({ id: d.id, docId: d.id, ...d.data() }, i))
         .filter(Boolean);
       const snapMap = new Map();
       docs.forEach(doc => snapMap.set(doc.id, doc));
@@ -57,336 +104,198 @@ export function startListeningFirestore() {
       console.warn("Firestore snapshot listener error:", err);
       const badge = document.getElementById("syncStatusBadge");
       if (badge) {
+        badge.classList.add("error");
         badge.textContent = "⚠️ เชื่อมต่อ Firestore ไม่สำเร็จ (" + (err.code || "error") + ")";
       }
     }
   );
 }
 
-/* ===== 2. GOOGLE SHEETS FETCHERS (.XLSX PRIMARY + GVIZ FALLBACK) ===== */
-function fetchGvizJsonp(url, timeoutMs = 15000) {
-  return new Promise((resolve, reject) => {
-    const cbName = "__gvizCb_" + Date.now() + "_" + Math.floor(Math.random() * 10000);
-    const script = document.createElement("script");
-    let settled = false;
-    const cleanup = () => {
-      try { delete window[cbName]; } catch (e) { window[cbName] = undefined; }
-      if (script.parentNode) script.parentNode.removeChild(script);
-    };
-    const timer = setTimeout(() => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      reject(new Error("หมดเวลารอการตอบกลับจาก Google Visualization JSONP"));
-    }, timeoutMs);
-
-    window[cbName] = resp => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      cleanup();
-      resolve(resp);
-    };
-    script.onerror = () => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      cleanup();
-      reject(new Error("โหลดสคริปต์ Google Visualization JSONP ไม่สำเร็จ"));
-    };
-    const sep = url.includes("?") ? "&" : "?";
-    script.src = `${url}${sep}tqx=${encodeURIComponent(`out:json;responseHandler:${cbName}`)}`;
-    document.head.appendChild(script);
-  });
-}
-
-function validateAndCollectRow({
-  excelRow,
-  rawDate,
-  rawDateFormatted,
-  rawStart,
-  rawStartFormatted,
-  rawEnd,
-  rawEndFormatted,
-  rawGame,
-  rawLeague,
-  rawChannel,
-  rawMedia,
-  rawNote,
-  rawAssign,
-  seenIds,
-  stats,
-  recordsOut,
-  warningsOut
-}) {
-  const sDate = String(rawDate ?? "").trim();
-  const sGame = String(rawGame ?? "").trim();
-  const sLeague = String(rawLeague ?? "").trim();
-  const sChannel = String(rawChannel ?? "").trim();
-  const sAssign = String(rawAssign ?? "").trim();
-
-  if (!sDate && !sGame && !sLeague && !sAssign) {
-    return; // blank row
-  }
-  stats.totalNonEmptyRows++;
-
-  // Detect #N/A formula error rows
-  if ([sDate, sGame, sLeague, sAssign].includes("#N/A")) {
-    stats.skippedInvalidCount++;
-    stats.naErrorRows++;
-    return;
-  }
-
-  // Detect broken 1900 serial rows (< 100) at top of Event Schedule
-  if ((typeof rawDate === "number" && rawDate >= 0 && rawDate < 100) ||
-      (/^\d+(\.\d+)?$/.test(sDate) && Number(sDate) < 100) ||
-      sDate.startsWith("1900") ||
-      String(rawDateFormatted || "").includes("1900")) {
-    stats.skippedInvalidCount++;
-    stats.broken1900Rows++;
-    return;
-  }
-
-  const isoDate = normalizeDateISO(rawDate, rawDateFormatted);
-  if (!isoDate) {
-    stats.skippedInvalidCount++;
-    return;
-  }
-
-  if (!sAssign || sAssign.toLowerCase() === "assign") {
-    stats.skippedUnassignedCount++;
-    return;
-  }
-
-  if (!sGame && !sLeague) {
-    stats.skippedInvalidCount++;
-    return;
-  }
-
-  // Row is assigned & valid -> check field-level warnings before fallback
-  const rowIssues = [];
-  if (!sChannel || sChannel === "#N/A") {
-    rowIssues.push("ไม่ระบุ Channel ในชีต");
-  }
-  if (rawStart === "" || rawStart === null || rawStart === undefined) {
-    rowIssues.push("ขาดเวลาเริ่ม (Start)");
-  }
-  if (rawEnd === "" || rawEnd === null || rawEnd === undefined) {
-    rowIssues.push("ขาดเวลาจบ (End)");
-  }
-  if (!sGame) {
-    rowIssues.push("ขาดชื่อคู่แข่งขัน (Game Name)");
-  }
-  if (!sLeague) {
-    rowIssues.push("ขาดชื่อลีก (League)");
-  }
-
-  const assignParts = sAssign.split(",").map(p => p.trim()).filter(Boolean);
-  const unknownNames = assignParts.filter(name => !KNOWN_ASSIGNEES.has(name));
-  if (unknownNames.length > 0) {
-    rowIssues.push(`ชื่อวิศวกรไม่อยู่ในรายชื่อหลัก (${unknownNames.join(", ")})`);
-  }
-
-  let baseId = `xlsx_${excelRow}_${isoDate}`.replace(/[^a-zA-Z0-9_-]/g, "_");
-  if (seenIds.has(baseId)) {
-    let suffix = 2;
-    while (seenIds.has(`${baseId}_d${suffix}`)) suffix++;
-    baseId = `${baseId}_d${suffix}`;
-    rowIssues.push("รหัสแถวซ้ำ (ปรับ ID อัตโนมัติ)");
-  }
-  seenIds.add(baseId);
-
-  const normItem = normalizeRecord({
-    id: baseId,
-    date: isoDate,
-    start: normalizeTimeHHMM(rawStart, rawStartFormatted),
-    end: normalizeTimeHHMM(rawEnd, rawEndFormatted),
-    feed: sGame,
-    name: sLeague,
-    channel: sChannel,
-    mediaId: String(rawMedia || "NA").trim(),
-    assign: sAssign,
-    status: "Pass",
-    note: String(rawNote || "").trim(),
-    isDeleted: false
-  }, excelRow);
-
-  if (!normItem) {
-    stats.skippedInvalidCount++;
-    return;
-  }
-
-  recordsOut.push(normItem);
-  if (rowIssues.length > 0) {
-    warningsOut.push({
-      excelRow,
-      id: normItem.id,
-      date: normItem.date,
-      time: `${normItem.start}-${normItem.end}`,
-      channel: normItem.channel || "(ว่าง)",
-      feed: normItem.feed || normItem.name,
-      league: normItem.name,
-      assign: normItem.assign,
-      issues: rowIssues
+/* ===== 2. SERVER-SIDE /api/sync-schedule FETCHER (ZERO SILENT FALLBACK) ===== */
+export async function fetchScheduleFromApi(endpoint = SYNC_API_ENDPOINT) {
+  let res;
+  try {
+    res = await fetch(endpoint, {
+      method: "GET",
+      cache: "no-store",
+      headers: {
+        Accept: "application/json"
+      }
     });
+  } catch (netErr) {
+    const err = new Error(
+      `ไม่สามารถเชื่อมต่อเซิร์ฟเวอร์ ${endpoint} ได้ (${netErr?.message || "Network Error"})`
+    );
+    err.code = "NETWORK_ERROR";
+    err.status = 0;
+    throw err;
   }
-}
 
-export async function fetchAndValidateGoogleSheet() {
-  const stats = {
-    sourceMode: "",
-    sourceLabel: "",
-    sourceWarning: "",
-    totalNonEmptyRows: 0,
-    skippedUnassignedCount: 0,
-    skippedInvalidCount: 0,
-    broken1900Rows: 0,
-    naErrorRows: 0
-  };
-  const recordsOut = [];
-  const warningsOut = [];
+  let rawText = "";
+  try {
+    rawText = await res.text();
+  } catch (readErr) {
+    const err = new Error(`อ่านข้อมูลตอบกลับจาก ${endpoint} ไม่สำเร็จ (HTTP ${res.status})`);
+    err.code = "READ_ERROR";
+    err.status = res.status;
+    throw err;
+  }
+
+  let payload = null;
+  try {
+    payload = rawText ? JSON.parse(rawText) : null;
+  } catch (parseErr) {
+    const snippet = rawText.replace(/\s+/g, " ").trim().slice(0, 140);
+    const err = new Error(
+      res.ok
+        ? `เซิร์ฟเวอร์ตอบกลับไม่ใช่ JSON จาก ${endpoint} (HTTP ${res.status}) — ตรวจสอบว่า Deploy บน Cloudflare Pages Functions แล้ว`
+        : `HTTP ${res.status} ${res.statusText || ""} จาก ${endpoint}${snippet ? ` — ${snippet}` : ""}`
+    );
+    err.code = "INVALID_JSON";
+    err.status = res.status;
+    throw err;
+  }
+
+  if (!res.ok || !payload || payload.ok !== true) {
+    const codePart = payload?.code ? `[${payload.code}] ` : "";
+    const msgPart = payload?.error || `HTTP ${res.status} ${res.statusText || "Request failed"}`;
+    const detailsPart = payload?.details ? ` — ${payload.details}` : "";
+    const err = new Error(`HTTP ${res.status} ${codePart}${msgPart}${detailsPart}`.trim());
+    err.code = payload?.code || `HTTP_${res.status}`;
+    err.status = res.status;
+    err.details = payload?.details || "";
+    throw err;
+  }
+
+  if (!Array.isArray(payload.items) || payload.items.length === 0) {
+    const err = new Error("เซิร์ฟเวอร์ตอบกลับสำเร็จแต่ไม่พบรายการแข่งขันที่มีการมอบหมายงาน (0 รายการ)");
+    err.code = "EMPTY_SCHEDULE";
+    err.status = res.status;
+    throw err;
+  }
+
   const seenIds = new Set();
-  const errors = [];
+  const records = [];
+  for (let i = 0; i < payload.items.length; i++) {
+    const rawItem = payload.items[i];
+    const canonicalId = String(rawItem?.docId || rawItem?.id || "").trim();
+    if (!canonicalId) continue;
 
-  // 1) Primary: Direct XLSX export (CORS enabled: Access-Control-Allow-Origin: *, includes ALL hidden + visible rows)
-  if (typeof XLSX !== "undefined") {
-    const xlsxUrl = `https://docs.google.com/spreadsheets/d/${SHEET_ID}/export?format=xlsx`;
-    try {
-      const res = await fetch(xlsxUrl, { cache: "no-store" });
-      if (!res.ok) {
-        throw new Error(`HTTP ${res.status} จาก Google Sheets XLSX Export`);
-      }
-      const buf = await res.arrayBuffer();
-      const wb = XLSX.read(buf, { type: "array", cellDates: false });
-      const ws = wb.Sheets["Event Schedule"] || wb.Sheets[wb.SheetNames[0]];
-      if (!ws) {
-        throw new Error("ไม่พบแท็บ 'Event Schedule' ในไฟล์ .xlsx");
-      }
-      const rows = XLSX.utils.sheet_to_json(ws, { header: 1, raw: true, defval: "" });
-      for (let i = 2; i < rows.length; i++) {
-        const row = rows[i] || [];
-        validateAndCollectRow({
-          excelRow: i + 1,
-          rawDate: row[2],
-          rawDateFormatted: "",
-          rawStart: row[3],
-          rawStartFormatted: "",
-          rawEnd: row[4],
-          rawEndFormatted: "",
-          rawGame: row[5],
-          rawLeague: row[6],
-          rawChannel: row[7],
-          rawMedia: row[8],
-          rawNote: row[9],
-          rawAssign: row[10],
-          seenIds,
-          stats,
-          recordsOut,
-          warningsOut
-        });
-      }
-      if (recordsOut.length > 0) {
-        stats.sourceMode = "live-xlsx";
-        stats.sourceLabel = "Google Sheets (.xlsx ต้นฉบับครบทุกแถว รวมแถวที่ซ่อน)";
-      }
-    } catch (xlsxErr) {
-      console.warn("Primary XLSX export fetch failed:", xlsxErr);
-      errors.push(`XLSX Export: ${xlsxErr.message || xlsxErr}`);
-    }
-  } else {
-    errors.push("ไม่พบไลบรารี SheetJS (XLSX) บนหน้าเว็บ");
+    const norm = normalizeRecord(
+      {
+        ...rawItem,
+        id: canonicalId,
+        docId: canonicalId,
+        source: rawItem.source || "google-drive-xlsx"
+      },
+      rawItem.excelRow || i + 1
+    );
+    if (!norm) continue;
+    if (seenIds.has(norm.id)) continue;
+    seenIds.add(norm.id);
+    records.push(norm);
   }
 
-  // 2) Fallback: Google Visualization API (JSONP -> fetch) if XLSX failed
-  if (recordsOut.length === 0) {
-    const tq = encodeURIComponent("select C,D,E,F,G,H,I,J,K");
-    const gvizUrl = `https://docs.google.com/spreadsheets/d/${SHEET_ID}/gviz/tq?headers=1&sheet=Event%20Schedule&tq=${tq}`;
-    let gvizData = null;
-
-    try {
-      gvizData = await fetchGvizJsonp(gvizUrl);
-    } catch (jsonpErr) {
-      errors.push(`GVIZ JSONP: ${jsonpErr.message || jsonpErr}`);
-      try {
-        const res = await fetch(`${gvizUrl}&tqx=out:json`, { cache: "no-store" });
-        if (res.ok) {
-          const txt = await res.text();
-          if (txt.includes("{")) {
-            gvizData = JSON.parse(txt.substring(txt.indexOf("{"), txt.lastIndexOf("}") + 1));
-          }
-        }
-      } catch (fetchErr) {
-        errors.push(`GVIZ Fetch: ${fetchErr.message || fetchErr}`);
-      }
-    }
-
-    if (gvizData && gvizData.table && Array.isArray(gvizData.table.rows)) {
-      gvizData.table.rows.forEach((r, idx) => {
-        const c = r.c || [];
-        validateAndCollectRow({
-          excelRow: idx + 2,
-          rawDate: c[0]?.v ?? "",
-          rawDateFormatted: c[0]?.f ?? "",
-          rawStart: c[1]?.v ?? "",
-          rawStartFormatted: c[1]?.f ?? "",
-          rawEnd: c[2]?.v ?? "",
-          rawEndFormatted: c[2]?.f ?? "",
-          rawGame: c[3]?.v ?? c[3]?.f ?? "",
-          rawLeague: c[4]?.v ?? c[4]?.f ?? "",
-          rawChannel: c[5]?.f ?? c[5]?.v ?? "",
-          rawMedia: c[6]?.f ?? c[6]?.v ?? "",
-          rawNote: c[7]?.v ?? "",
-          rawAssign: c[8]?.v ?? c[8]?.f ?? "",
-          seenIds,
-          stats,
-          recordsOut,
-          warningsOut
-        });
-      });
-
-      if (recordsOut.length > 0) {
-        stats.sourceMode = "live-gviz";
-        stats.sourceLabel = "Google Visualization API (เฉพาะแถวที่ไม่ถูกซ่อนในชีต)";
-        stats.sourceWarning = "⚠️ โหลดผ่านโหมดสำรอง gviz ซึ่ง Google Sheets จะส่งมาเฉพาะแถวที่ไม่ได้กด Hide ไว้ แนะนำให้ตรวจสอบการเชื่อมต่อเพื่อดึงแบบ .xlsx เต็มรูปแบบ";
-      }
-    }
+  if (records.length === 0) {
+    const err = new Error("รายการทั้งหมดที่ได้รับจาก /api/sync-schedule ไม่ผ่านการตรวจสอบความถูกต้อง (0 รายการ)");
+    err.code = "EMPTY_VALID_RECORDS";
+    err.status = res.status;
+    throw err;
   }
 
-  if (recordsOut.length === 0) {
-    throw new Error("ไม่สามารถดึงข้อมูลจาก Google Sheets ได้ (" + errors.join(" | ") + ")");
-  }
+  const dates = records.map(r => r.date).filter(Boolean).sort();
+  const rawStats = payload.stats || {};
+  const sourceLabel =
+    rawStats.sourceLabel ||
+    payload.source?.label ||
+    "Google Drive (.xlsx via /api/sync-schedule)";
 
-  const dates = recordsOut.map(r => r.date).filter(Boolean).sort();
+  const stats = {
+    sourceMode: rawStats.sourceMode || payload.source?.mode || "cloudflare-drive-xlsx",
+    sourceLabel,
+    sourceWarning: rawStats.sourceWarning || "",
+    totalRowsScanned: Number(rawStats.totalRowsScanned ?? 0),
+    totalNonEmptyRows: Number(rawStats.totalNonEmptyRows ?? 0),
+    validCount: Number(rawStats.validCount ?? records.length),
+    skippedUnassignedCount: Number(rawStats.skippedUnassignedCount ?? 0),
+    skippedInvalidCount: Number(rawStats.skippedInvalidCount ?? 0),
+    broken1900Rows: Number(rawStats.broken1900Rows ?? 0),
+    naErrorRows: Number(rawStats.naErrorRows ?? 0),
+    falseAssignRows: Number(rawStats.falseAssignRows ?? 0),
+    warningsCount: Number(rawStats.warningsCount ?? (Array.isArray(payload.warnings) ? payload.warnings.length : 0))
+  };
+
+  const warnings = Array.isArray(payload.warnings) ? payload.warnings : [];
+
   return {
+    source: payload.source || { mode: stats.sourceMode, label: stats.sourceLabel },
+    syncedAt: payload.syncedAt || new Date().toISOString(),
+    months: Array.isArray(payload.months) ? payload.months : [...new Set(records.map(r => r.date.slice(0, 7)))].sort(),
+    monthCounts: payload.monthCounts || {},
     stats,
-    records: recordsOut,
-    warnings: warningsOut,
-    minDate: dates[0] || "-",
-    maxDate: dates[dates.length - 1] || "-"
+    records,
+    warnings,
+    minDate: payload.minDate || dates[0] || "-",
+    maxDate: payload.maxDate || dates[dates.length - 1] || "-"
   };
 }
+
+export const fetchAndValidateGoogleSheet = fetchScheduleFromApi;
 
 /* ===== 3. DIFF & SMART MERGE BUILDER ===== */
 function buildExistingMaps() {
   const byId = new Map();
-  const bySignature = new Map();
+  const bySignatureQueue = new Map();
   const manualRecords = [];
+  const allKnownById = new Map();
 
   appState.allRecords.forEach(r => {
+    allKnownById.set(r.id, r);
+  });
+  // Include any live Firestore snapshot docs so stale cleanup catches docs even if local cache differed
+  if (appState.firestoreSnapshotMap && appState.firestoreSnapshotMap.size > 0) {
+    appState.firestoreSnapshotMap.forEach((doc, id) => {
+      if (!allKnownById.has(id)) {
+        allKnownById.set(id, doc);
+      }
+    });
+  }
+
+  allKnownById.forEach(r => {
     byId.set(r.id, r);
-    const sig = `${r.date}|${r.start}|${r.feed}`;
-    if (!bySignature.has(sig)) bySignature.set(sig, r);
-    if (!String(r.id).startsWith("xlsx_")) {
+    const sig = `${r.date}|${r.start}|${r.feed}|${r.channel || ""}`;
+    if (!bySignatureQueue.has(sig)) bySignatureQueue.set(sig, []);
+    bySignatureQueue.get(sig).push(r);
+    if (!isSyncedSheetDoc(r)) {
       manualRecords.push(r);
     }
   });
 
-  return { byId, bySignature, manualRecords };
+  return { byId, bySignatureQueue, manualRecords, allKnownById };
+}
+
+function matchPreviousRecord(rec, byId, bySignatureQueue, claimedPrevIds) {
+  const exact = byId.get(rec.id);
+  if (exact && !claimedPrevIds.has(exact.id)) {
+    claimedPrevIds.add(exact.id);
+    return exact;
+  }
+  const sig = `${rec.date}|${rec.start}|${rec.feed}|${rec.channel || ""}`;
+  const candidates = bySignatureQueue.get(sig) || [];
+  for (let i = 0; i < candidates.length; i++) {
+    const cand = candidates[i];
+    if (!claimedPrevIds.has(cand.id) && isSyncedSheetDoc(cand)) {
+      claimedPrevIds.add(cand.id);
+      return cand;
+    }
+  }
+  return null;
 }
 
 function computeDiffSummary(pulledRecords) {
-  const { byId, bySignature, manualRecords } = buildExistingMaps();
+  const { byId, bySignatureQueue, manualRecords, allKnownById } = buildExistingMaps();
   const pulledIds = new Set(pulledRecords.map(r => r.id));
+  const claimedPrevIds = new Set();
 
   let newCount = 0;
   let updatedCount = 0;
@@ -394,18 +303,20 @@ function computeDiffSummary(pulledRecords) {
   let preservedCustomCount = 0;
 
   pulledRecords.forEach(rec => {
-    const prev = byId.get(rec.id) || bySignature.get(`${rec.date}|${rec.start}|${rec.feed}`);
+    const prev = matchPreviousRecord(rec, byId, bySignatureQueue, claimedPrevIds);
     if (!prev) {
       newCount++;
       return;
     }
     const changed =
+      prev.id !== rec.id ||
       prev.date !== rec.date ||
       prev.start !== rec.start ||
       prev.end !== rec.end ||
       (prev.channel || "") !== (rec.channel || "") ||
       (prev.name || "") !== (rec.name || "") ||
       (prev.feed || "") !== (rec.feed || "") ||
+      (prev.mediaId || "") !== (rec.mediaId || "") ||
       (prev.assign || "") !== (rec.assign || "");
     if (changed) updatedCount++;
     else unchangedCount++;
@@ -415,9 +326,20 @@ function computeDiffSummary(pulledRecords) {
     }
   });
 
-  const staleXlsxDocs = appState.allRecords.filter(
-    r => String(r.id).startsWith("xlsx_") && !pulledIds.has(r.id)
-  );
+  const staleById = new Map();
+  allKnownById.forEach(doc => {
+    if (isSyncedSheetDoc(doc) && !pulledIds.has(doc.id)) {
+      staleById.set(doc.id, doc);
+    }
+  });
+  if (appState.remoteSyncedDocIds && appState.remoteSyncedDocIds.size > 0) {
+    appState.remoteSyncedDocIds.forEach(rawId => {
+      if (!pulledIds.has(rawId) && !staleById.has(rawId)) {
+        staleById.set(rawId, { id: rawId, docId: rawId, source: "google-drive-xlsx" });
+      }
+    });
+  }
+  const staleXlsxDocs = [...staleById.values()];
 
   return {
     newCount,
@@ -430,12 +352,13 @@ function computeDiffSummary(pulledRecords) {
 }
 
 function buildFinalMergedRecords(pulledRecords, preserveCustomStatus, removeStaleXlsx) {
-  const { byId, bySignature, manualRecords } = buildExistingMaps();
+  const { byId, bySignatureQueue, manualRecords, allKnownById } = buildExistingMaps();
   const pulledIds = new Set(pulledRecords.map(r => r.id));
+  const claimedPrevIds = new Set();
   const nowIso = new Date().toISOString();
 
   const mergedSheetRecords = pulledRecords.map(rec => {
-    const prev = byId.get(rec.id) || bySignature.get(`${rec.date}|${rec.start}|${rec.feed}`);
+    const prev = matchPreviousRecord(rec, byId, bySignatureQueue, claimedPrevIds);
     if (prev && preserveCustomStatus) {
       return {
         ...rec,
@@ -452,9 +375,14 @@ function buildFinalMergedRecords(pulledRecords, preserveCustomStatus, removeStal
     };
   });
 
-  const keptStale = removeStaleXlsx
-    ? []
-    : appState.allRecords.filter(r => String(r.id).startsWith("xlsx_") && !pulledIds.has(r.id));
+  const keptStale = [];
+  if (!removeStaleXlsx) {
+    allKnownById.forEach(doc => {
+      if (isSyncedSheetDoc(doc) && !pulledIds.has(doc.id)) {
+        keptStale.push(doc);
+      }
+    });
+  }
 
   return [...mergedSheetRecords, ...keptStale, ...manualRecords];
 }
@@ -477,6 +405,8 @@ function computeDeltaRecordsToWrite(finalRecords, forceFullSync) {
       (remote.assign || "") !== (rec.assign || "") ||
       (remote.status || "Pass") !== (rec.status || "Pass") ||
       (remote.note || "") !== (rec.note || "") ||
+      (remote.excelRow || null) !== (rec.excelRow || null) ||
+      (remote.source || "") !== (rec.source || "") ||
       Boolean(remote.isDeleted) !== Boolean(rec.isDeleted)
     );
   });
@@ -493,7 +423,7 @@ export function refreshPreviewDeltaHint() {
   if (!pendingPreviewState) return;
   const { pullResult, diff } = pendingPreviewState;
   const preserveCustom = document.getElementById("spPreserveStatusChk")?.checked ?? true;
-  const removeStale = document.getElementById("spRemoveStaleChk")?.checked ?? false;
+  const removeStale = document.getElementById("spRemoveStaleChk")?.checked ?? true;
   const forceFull = document.getElementById("spForceFullSyncChk")?.checked ?? false;
 
   const finalRecords = buildFinalMergedRecords(pullResult.records, preserveCustom, removeStale);
@@ -506,7 +436,7 @@ export function refreshPreviewDeltaHint() {
     if (!db || !appState.currentUser) {
       deltaHint.textContent = "(เข้าสู่ระบบ Firebase เพื่อเปิดโหมด Delta Sync)";
     } else if (forceFull || appState.firestoreSnapshotMap.size === 0) {
-      deltaHint.textContent = `(จะเขียนทั้งหมด ${finalRecords.length.toLocaleString()} รายการ)`;
+      deltaHint.textContent = `(จะเขียนทั้งหมด ${finalRecords.length.toLocaleString()} รายการ${delCount > 0 ? ` และลบเก่า ${delCount.toLocaleString()} รายการ` : ""})`;
     } else {
       const savedPct = finalRecords.length > 0
         ? Math.max(0, Math.round((1 - deltaRecords.length / finalRecords.length) * 100))
@@ -528,10 +458,11 @@ export function refreshPreviewDeltaHint() {
 }
 
 function renderSyncPreviewModalContent(pullResult, diff) {
-  const { stats, records, warnings, minDate, maxDate } = pullResult;
+  const { stats, records, warnings, minDate, maxDate, months } = pullResult;
+  const monthCountText = Array.isArray(months) && months.length > 0 ? ` • ${months.length} เดือน` : "";
 
   document.getElementById("syncPrevSourceLabel").textContent =
-    `แหล่งข้อมูล: ${stats.sourceLabel} • ช่วงวันที่ ${minDate} ถึง ${maxDate}`;
+    `แหล่งข้อมูล: ${stats.sourceLabel} • ช่วงวันที่ ${minDate} ถึง ${maxDate}${monthCountText}`;
 
   const srcWarnEl = document.getElementById("syncPrevSourceWarn");
   if (stats.sourceWarning) {
@@ -572,8 +503,11 @@ function renderSyncPreviewModalContent(pullResult, diff) {
 
   document.getElementById("spStaleCountHint").textContent =
     diff.staleXlsxDocs.length > 0
-      ? `(พบ ${diff.staleXlsxDocs.length.toLocaleString()} รายการเก่าในระบบที่ไม่มีอยู่ในชีตชุดนี้)`
+      ? `(พบ ${diff.staleXlsxDocs.length.toLocaleString()} รายการเก่าจากชีตที่ไม่มีอยู่ในข้อมูลชุดล่าสุด — ระบบจะลบเฉพาะเอกสารที่ซิงก์จากชีต ไม่กระทบรายการที่เพิ่มเอง)`
       : `(ไม่มีรายการเก่าค้าง)`;
+
+  const removeStaleChk = document.getElementById("spRemoveStaleChk");
+  if (removeStaleChk) removeStaleChk.checked = true;
 
   const forceChk = document.getElementById("spForceFullSyncChk");
   if (forceChk) forceChk.checked = false;
@@ -586,12 +520,12 @@ function renderSyncPreviewModalContent(pullResult, diff) {
   } else {
     warnBody.innerHTML = warnings.map(w => `
       <tr>
-        <td style="font-family:var(--mono); font-weight:700;">Row ${w.excelRow}</td>
+        <td style="font-family:var(--mono); font-weight:700;">Row ${escapeHtml(w.excelRow)}</td>
         <td style="font-family:var(--mono); white-space:nowrap;">${escapeHtml(w.date)}</td>
         <td style="font-family:var(--mono); white-space:nowrap;">${escapeHtml(w.time)}</td>
         <td><strong>${escapeHtml(w.league)}</strong> — ${escapeHtml(w.feed)}</td>
         <td>${escapeHtml(w.assign)}</td>
-        <td><span class="badge Issue">${escapeHtml(w.issues.join(", "))}</span></td>
+        <td><span class="badge Issue">${escapeHtml((w.issues || []).join(", "))}</span></td>
       </tr>
     `).join("");
   }
@@ -637,13 +571,14 @@ export async function startSyncWithPreview() {
   const badge = document.getElementById("syncStatusBadge");
   const syncBtn = document.getElementById("syncAllSportsBtn");
   if (syncBtn) syncBtn.disabled = true;
+  hideSyncErrorBanner();
   if (badge) {
-    badge.classList.remove("empty");
-    badge.textContent = "⏳ กำลังดึงและตรวจสอบไฟล์ .xlsx จาก Google Sheets...";
+    badge.classList.remove("empty", "error");
+    badge.textContent = "⏳ กำลังดึงไฟล์ .xlsx ล่าสุดผ่าน /api/sync-schedule...";
   }
 
   try {
-    const pullResult = await fetchAndValidateGoogleSheet();
+    const pullResult = await fetchScheduleFromApi();
     const diff = computeDiffSummary(pullResult.records);
     pendingPreviewState = { pullResult, diff };
 
@@ -656,19 +591,24 @@ export async function startSyncWithPreview() {
     if (modal) modal.classList.add("open");
 
     if (badge) {
-      badge.textContent = `● ตรวจสอบชีตสำเร็จ พร้อมซิงก์ ${pullResult.records.length.toLocaleString()} รายการ`;
+      badge.classList.remove("error");
+      badge.textContent = `● ตรวจสอบตารางล่าสุดสำเร็จ พร้อมซิงก์ ${pullResult.records.length.toLocaleString()} รายการ (${pullResult.minDate} – ${pullResult.maxDate})`;
     }
   } catch (err) {
-    console.error("Google Sheet sync check failed:", err);
-    const msg = err.message || String(err);
-    if (badge) {
-      badge.textContent = "⚠️ ดึงข้อมูลจาก Google Sheet ไม่สำเร็จ";
-    }
-    showToast("❌ ดึงข้อมูลไม่สำเร็จ: " + msg, true);
+    console.error("Schedule sync (/api/sync-schedule) failed:", err);
+    const reason = err?.message || String(err);
+    // Keep current UI state strictly honest — NEVER silently load stale embedded feeds
+    showSyncErrorBanner(
+      "❌ ไม่สามารถดึงตารางถ่ายทอดสดล่าสุดจาก /api/sync-schedule ได้",
+      reason
+    );
+    showToast("❌ ดึงข้อมูลไม่สำเร็จ: " + reason, true);
   } finally {
     if (syncBtn) syncBtn.disabled = false;
   }
 }
+
+export const syncAllSportsFromGoogleSheet = startSyncWithPreview;
 
 export function switchSyncPreviewTab(tabName) {
   const warnBtn = document.getElementById("spWarnTabBtn");
@@ -684,8 +624,8 @@ export function switchSyncPreviewTab(tabName) {
   samplePanel.style.display = isWarn ? "none" : "block";
 }
 
-/* ===== 5. BATCH WRITE & DELETE TO FIRESTORE ===== */
-export async function uploadRecordsToFirestore(recordsToUpload, staleDocsToDelete = [], progressCb = null) {
+/* ===== 5. BATCH WRITE & STALE DOC CLEANUP IN FIRESTORE (<= 400 OPS/BATCH) ===== */
+export async function uploadRecordsToFirestore(recordsToUpload, staleDocsToDelete = [], progressCb = null, options = {}) {
   if (!db) {
     return { ok: false, error: "ไม่ได้เชื่อมต่อไลบรารี Firebase Firestore" };
   }
@@ -693,30 +633,66 @@ export async function uploadRecordsToFirestore(recordsToUpload, staleDocsToDelet
     return { ok: false, error: "ยังไม่ได้เข้าสู่ระบบ Firebase Authentication กรุณาคลิกเข้าสู่ระบบก่อนซิงก์ขึ้นคลาวด์" };
   }
 
-  const totalOps = recordsToUpload.length + staleDocsToDelete.length;
-  if (totalOps === 0) {
-    if (progressCb) progressCb(0, 0, "ไม่มีรายการเปลี่ยนแปลง ข้อมูลใน Firestore เป็นปัจจุบันแล้ว!");
-    return { ok: true, error: "" };
-  }
-
   appState.isSyncingBatch = true;
-  let completedOps = 0;
 
   try {
-    // 1. Delete stale docs if requested
-    if (staleDocsToDelete.length > 0) {
+    // If stale cleanup requested and we have a pulledIdSet, reconcile against raw remote synced IDs
+    // (including any corrupted xlsx_* docs skipped by normalizeRecord) or live Firestore feeds if snapshot wasn't hydrated yet.
+    let staleIdsToDelete = staleDocsToDelete.map(d => (typeof d === "string" ? d : d.id)).filter(Boolean);
+    if (options.removeStale && options.pulledIds instanceof Set) {
+      const staleSet = new Set(staleIdsToDelete);
+      const hasHydratedRemote =
+        (appState.remoteSyncedDocIds && appState.remoteSyncedDocIds.size > 0) ||
+        appState.firestoreSnapshotMap.size > 0;
+      if (!hasHydratedRemote) {
+        const remoteSnap = await db.collection("feeds").get();
+        remoteSnap.docs.forEach(docSnap => {
+          const data = docSnap.data() || {};
+          if (isSyncedSheetDoc({ id: docSnap.id, source: data.source }) && !options.pulledIds.has(docSnap.id)) {
+            staleSet.add(docSnap.id);
+          }
+        });
+      } else {
+        appState.firestoreSnapshotMap.forEach((doc, id) => {
+          if (isSyncedSheetDoc(doc) && !options.pulledIds.has(id)) {
+            staleSet.add(id);
+          }
+        });
+        if (appState.remoteSyncedDocIds) {
+          appState.remoteSyncedDocIds.forEach(rawId => {
+            if (!options.pulledIds.has(rawId)) {
+              staleSet.add(rawId);
+            }
+          });
+        }
+      }
+      staleIdsToDelete = [...staleSet];
+    }
+
+    const totalOps = recordsToUpload.length + staleIdsToDelete.length;
+    if (totalOps === 0) {
+      if (progressCb) progressCb(0, 0, "ไม่มีรายการเปลี่ยนแปลง ข้อมูลใน Firestore เป็นปัจจุบันแล้ว!");
+      return { ok: true, error: "", deletedCount: 0, writtenCount: 0 };
+    }
+
+    let completedOps = 0;
+    const BATCH_LIMIT = 400; // Safely below Firestore's 500-op/batch limit
+
+    // 1. Delete stale synced docs (xlsx_* / google-drive-xlsx not in latest schedule; manual docs preserved)
+    if (staleIdsToDelete.length > 0) {
       let delBatch = db.batch();
       let delOp = 0;
-      for (let i = 0; i < staleDocsToDelete.length; i++) {
-        const staleId = staleDocsToDelete[i].id;
+      for (let i = 0; i < staleIdsToDelete.length; i++) {
+        const staleId = staleIdsToDelete[i];
         const docRef = db.collection("feeds").doc(staleId);
         delBatch.delete(docRef);
         appState.firestoreSnapshotMap.delete(staleId);
+        if (appState.remoteSyncedDocIds) appState.remoteSyncedDocIds.delete(staleId);
         delOp++;
         completedOps++;
-        if (delOp >= 400) {
+        if (delOp >= BATCH_LIMIT) {
           await delBatch.commit();
-          if (progressCb) progressCb(completedOps, totalOps, "กำลังลบรายการเก่าที่ไม่อยู่ในชีต...");
+          if (progressCb) progressCb(completedOps, totalOps, "กำลังลบรายการเก่าที่ไม่อยู่ในตารางล่าสุด...");
           delBatch = db.batch();
           delOp = 0;
         }
@@ -727,25 +703,29 @@ export async function uploadRecordsToFirestore(recordsToUpload, staleDocsToDelet
       }
     }
 
-    // 2. Upsert changed/new normalized records in chunks of 400
+    // 2. Upsert changed/new normalized records using deterministic Doc IDs in chunks of 400
     let batch = db.batch();
     let op = 0;
     for (let i = 0; i < recordsToUpload.length; i++) {
       const rec = recordsToUpload[i];
-      const docId = String(rec.id || `xlsx_${i}_${rec.date}`).replace(/[^a-zA-Z0-9_-]/g, "_");
+      const docId = String(rec.docId || rec.id).replace(/[^a-zA-Z0-9_-]/g, "_");
       const docRef = db.collection("feeds").doc(docId);
       const payload = sanitizeForFirestore({
         ...rec,
         id: docId,
+        docId,
         isDeleted: Boolean(rec.isDeleted),
         updatedBy: appState.currentUser.email || "web-sync"
       });
       batch.set(docRef, payload, { merge: true });
       appState.firestoreSnapshotMap.set(docId, payload);
+      if (appState.remoteSyncedDocIds && isSyncedSheetDoc(payload)) {
+        appState.remoteSyncedDocIds.add(docId);
+      }
       op++;
       completedOps++;
 
-      if (op >= 400) {
+      if (op >= BATCH_LIMIT) {
         await batch.commit();
         if (progressCb) progressCb(completedOps, totalOps, "กำลังบันทึกข้อมูลลง Firebase Firestore...");
         batch = db.batch();
@@ -757,10 +737,10 @@ export async function uploadRecordsToFirestore(recordsToUpload, staleDocsToDelet
       if (progressCb) progressCb(completedOps, totalOps, "บันทึกข้อมูลครบทุกรายการแล้ว!");
     }
 
-    return { ok: true, error: "" };
+    return { ok: true, error: "", deletedCount: staleIdsToDelete.length, writtenCount: recordsToUpload.length };
   } catch (err) {
     console.error("Firestore batch upload error:", err);
-    return { ok: false, error: formatFirebaseError(err) };
+    return { ok: false, error: formatFirebaseError(err), deletedCount: 0, writtenCount: 0 };
   } finally {
     appState.isSyncingBatch = false;
   }
@@ -770,7 +750,7 @@ export async function confirmSyncFromPreview() {
   if (!pendingPreviewState) return;
   const { pullResult, diff } = pendingPreviewState;
   const preserveCustom = document.getElementById("spPreserveStatusChk")?.checked ?? true;
-  const removeStale = document.getElementById("spRemoveStaleChk")?.checked ?? false;
+  const removeStale = document.getElementById("spRemoveStaleChk")?.checked ?? true;
   const forceFull = document.getElementById("spForceFullSyncChk")?.checked ?? false;
 
   const confirmBtn = document.getElementById("confirmSyncPreviewBtn");
@@ -785,6 +765,7 @@ export async function confirmSyncFromPreview() {
   progText.textContent = "⏳ กำลังเตรียมข้อมูลและคำนวณส่วนต่าง (Delta)...";
   progFill.style.width = "8%";
 
+  const pulledIds = new Set(pullResult.records.map(r => r.id));
   const finalRecords = buildFinalMergedRecords(pullResult.records, preserveCustom, removeStale);
   const deltaToUpload = computeDeltaRecordsToWrite(finalRecords, forceFull);
   const staleToDelete = removeStale ? diff.staleXlsxDocs : [];
@@ -807,22 +788,28 @@ export async function confirmSyncFromPreview() {
   });
 
   if (db && appState.currentUser) {
-    const res = await uploadRecordsToFirestore(deltaToUpload, staleToDelete, (done, total, stageText) => {
-      const pct = total > 0 ? Math.min(100, Math.round((done / total) * 100)) : 100;
-      progFill.style.width = `${pct}%`;
-      progText.textContent = total > 0
-        ? `⏳ ${stageText} (${done.toLocaleString()} / ${total.toLocaleString()} • ${pct}%)`
-        : `✅ ${stageText}`;
-      if (badge) {
-        badge.textContent = `⏳ กำลังซิงก์เข้า Firebase... (${pct}%)`;
-      }
-    });
+    const res = await uploadRecordsToFirestore(
+      deltaToUpload,
+      staleToDelete,
+      (done, total, stageText) => {
+        const pct = total > 0 ? Math.min(100, Math.round((done / total) * 100)) : 100;
+        progFill.style.width = `${pct}%`;
+        progText.textContent = total > 0
+          ? `⏳ ${stageText} (${done.toLocaleString()} / ${total.toLocaleString()} • ${pct}%)`
+          : `✅ ${stageText}`;
+        if (badge) {
+          badge.textContent = `⏳ กำลังซิงก์เข้า Firebase... (${pct}%)`;
+        }
+      },
+      { removeStale, pulledIds }
+    );
 
     if (!res.ok) {
       progText.style.color = "var(--fix)";
       progText.textContent = `❌ อัปเดตในเครื่องแล้ว แต่เขียนลง Firestore ไม่สำเร็จ: ${res.error}`;
       confirmBtn.disabled = false;
       if (badge) {
+        badge.classList.add("error");
         badge.textContent = `⚠️ อัปเดตเฉพาะในเครื่อง (${appState.records.length.toLocaleString()} รายการ) — ซิงก์ Cloud ติดปัญหา`;
       }
       showToast("⚠️ ซิงก์เข้า Firestore ไม่สำเร็จ: " + res.error, true);
@@ -831,13 +818,15 @@ export async function confirmSyncFromPreview() {
 
     progFill.style.width = "100%";
     progText.style.color = "var(--pass)";
+    const actualDeleted = res.deletedCount ?? staleToDelete.length;
     const writeSummary = `${deltaToUpload.length.toLocaleString()} เขียนเพิ่ม/แก้` +
-      (staleToDelete.length > 0 ? `, ลบเก่า ${staleToDelete.length.toLocaleString()}` : "");
+      (actualDeleted > 0 ? `, ลบเก่า ${actualDeleted.toLocaleString()}` : "");
     progText.textContent = `✅ ซิงก์เข้า Firebase Firestore สำเร็จ! (${writeSummary} • รวมทั้งระบบ ${appState.records.length.toLocaleString()} รายการ)`;
     if (badge) {
+      badge.classList.remove("error");
       badge.textContent = `● ซิงก์เข้า Firebase สำเร็จ (${appState.records.length.toLocaleString()} รายการ • เขียนจริง ${deltaToUpload.length.toLocaleString()})`;
     }
-    showToast(`✅ ซิงก์เข้า Firestore สำเร็จ! (เขียนเฉพาะส่วนต่าง ${deltaToUpload.length.toLocaleString()} รายการ)`);
+    showToast(`✅ ซิงก์เข้า Firestore สำเร็จ! (${writeSummary})`);
     setTimeout(() => {
       closeSyncPreviewModal();
     }, 650);
@@ -846,6 +835,7 @@ export async function confirmSyncFromPreview() {
     progText.style.color = "var(--pass)";
     progText.textContent = `✅ บันทึกข้อมูลลงเบราว์เซอร์เครื่องนี้แล้ว (${finalRecords.length.toLocaleString()} รายการ)`;
     if (badge) {
+      badge.classList.remove("error");
       badge.textContent = `● อัปเดตข้อมูลในเครื่องแล้ว (${appState.records.length.toLocaleString()} รายการ — ยังไม่ได้ Login Cloud)`;
     }
     showToast(`✅ ดึงข้อมูล ${appState.records.length.toLocaleString()} รายการลงเครื่องเรียบร้อย (เข้าสู่ระบบ Firebase หากต้องการซิงก์ขึ้นคลาวด์)`);
@@ -904,6 +894,7 @@ export async function executeClearDatabase() {
           if (progBox) progBox.textContent = `⏳ กำลังลบคอลเลกชัน reports... (${done}/${tot} รายการ)`;
         });
         appState.firestoreSnapshotMap.clear();
+        if (appState.remoteSyncedDocIds) appState.remoteSyncedDocIds.clear();
       } catch (fireErr) {
         console.error("Firestore clear error:", fireErr);
         const errMsg = formatFirebaseError(fireErr);
@@ -935,7 +926,12 @@ export async function executeClearDatabase() {
     appState.allRecords = [];
     appState.weekAnchorAutoSet = false;
     appState.reportWeekAnchorAutoSet = false;
+    appState.userSelectedWeek = false;
+    appState.userSelectedWkWeek = false;
+    appState.userSelectedReportWeek = false;
+    appState.userSelectedMonth = false;
     splitRecords();
+    initWeekAnchors(true);
     refreshAllViews();
 
     if (progBox && appState.currentUser) {

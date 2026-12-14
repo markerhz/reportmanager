@@ -55,7 +55,7 @@
       </div>
       <div style="font-size:13px; line-height:1.65; color:var(--ink-soft);">
         ระบบจะทำการลบข้อมูลทั้งหมดใน <strong>Firebase Firestore</strong> (ทั้งคอลเลกชัน <code>feeds</code> และ <code>reports</code>) รวมถึงล้าง Cache ในเครื่องให้เป็น <strong>0 รายการ (ว่างเปล่า)</strong> ทันที<br><br>
-        หลังจากลบเสร็จแล้ว คุณสามารถกดปุ่ม <strong>🔄 ดึงข้อมูลกีฬาทั้งหมด (Google Sheet)</strong> เพื่อดึงข้อมูลทั้ง 1,599 รายการจากชีตตัวจริงบันทึกกลับเข้า Firebase และคำนวณกราฟใหม่ได้ทันที
+        หลังจากลบเสร็จแล้ว คุณสามารถกดปุ่ม <strong>🔄 ดึงข้อมูล</strong> เพื่อดึงข้อมูลทั้งหมดจากชีตต้นฉบับผ่าน <code>/api/sync-schedule</code> บันทึกกลับเข้า Firebase และคำนวณกราฟใหม่ได้ทันที
       </div>
       <div id="clearDbProgressBox" style="display:none; padding:10px 12px; border-radius:10px; background:var(--surface-2); border:1px solid var(--border); font-size:12.5px; font-family:var(--mono); color:var(--blue);"></div>
       <div style="display:flex; justify-content:flex-end; gap:8px;">
@@ -173,6 +173,18 @@
 
       <div class="content-area">
 
+        <!-- Prominent Sync Error Banner (shown on /api/sync-schedule failure; never silently loads stale data) -->
+        <div id="syncErrorBanner" class="sync-error-banner" role="alert" aria-live="assertive">
+          <div class="sync-error-banner-body">
+            <div class="sync-error-banner-title" id="syncErrorTitle">❌ ไม่สามารถดึงตารางถ่ายทอดสดล่าสุดได้</div>
+            <div class="sync-error-banner-detail" id="syncErrorDetail"></div>
+          </div>
+          <div class="sync-error-banner-actions">
+            <button type="button" id="syncErrorRetryBtn" class="btn sm danger">🔄 ลองใหม่</button>
+            <button type="button" id="syncErrorDismissBtn" class="btn sm ghost" title="ปิดแถบแจ้งเตือน">✕</button>
+          </div>
+        </div>
+
         <!-- =========================================================
              VIEW 1: ORIGINAL DASHBOARD (view-dashboard)
         ========================================================== -->
@@ -183,7 +195,7 @@
                 <div class="seg" id="periodSeg">
                   <button type="button" class="seg-btn active" data-period="week">รายสัปดาห์</button>
                   <button type="button" class="seg-btn" data-period="range">ช่วงวันที่</button>
-                  <button type="button" class="seg-btn" data-period="all" id="periodAllBtn">ทั้งหมด (1,599)</button>
+                  <button type="button" class="seg-btn" data-period="all" id="periodAllBtn">ทั้งหมด (0)</button>
                 </div>
 
                 <!-- Weekly Navigation Controls (Fixed & Active by Default) -->
@@ -196,9 +208,9 @@
 
                 <!-- Custom Date Range Controls -->
                 <div id="rangeWrap" style="display:none; align-items:center; gap:6px;">
-                  <input type="date" id="rangeStart" value="2026-09-01">
+                  <input type="date" id="rangeStart">
                   <span style="font-size:12px; color:var(--ink-soft);">ถึง</span>
-                  <input type="date" id="rangeEnd" value="2026-11-05">
+                  <input type="date" id="rangeEnd">
                 </div>
               </div>
 
@@ -354,7 +366,7 @@
                   </div>
                   <div id="wkMonthNavWrap" style="display:none; align-items:center; gap:8px; flex-wrap:wrap;">
                     <select id="wkDynamicMonthSelect" title="เลือกเดือนจากฐานข้อมูลอัตโนมัติ" style="padding:6px 10px; font-size:12.5px; font-weight:700;"></select>
-                    <input type="month" id="wkMonthInputPicker" value="2026-10" title="เลือกเดือนและปีใดก็ได้" style="padding:5px 8px; font-size:12.5px; font-family:var(--mono);">
+                    <input type="month" id="wkMonthInputPicker" title="เลือกเดือนและปีใดก็ได้" style="padding:5px 8px; font-size:12.5px; font-family:var(--mono);">
                   </div>
                 </div>
                 <div style="font-size:12px; color:var(--ink-soft);">
@@ -492,12 +504,9 @@
                 <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
                   <span style="font-size:13px; font-weight:700;">เลือกวันที่ (Broadcast Date):</span>
                   <button type="button" id="wkPrevDayBtn" class="btn sm">◀ วันก่อนหน้า</button>
-                  <input type="date" id="wkDailyDateInput" value="2026-10-24" min="2026-08-01">
+                  <input type="date" id="wkDailyDateInput">
                   <button type="button" id="wkNextDayBtn" class="btn sm">วันถัดไป ▶</button>
-                  <button type="button" class="btn sm wk-quick-date" data-date="2026-09-19">19 ก.ย. (Asian Games)</button>
-                  <button type="button" class="btn sm wk-quick-date" data-date="2026-10-04">4 ต.ค. (TL+ยุโรป)</button>
-                  <button type="button" class="btn sm wk-quick-date" data-date="2026-10-24">24 ต.ค. (เสาร์ใหญ่)</button>
-                  <button type="button" class="btn sm wk-quick-date" data-date="2026-10-31">31 ต.ค. (อัปเดตล่าสุด)</button>
+                  <span id="wkQuickDateBtns" style="display:inline-flex; align-items:center; gap:6px; flex-wrap:wrap;"></span>
                 </div>
                 <span class="badge Pass" id="wkDailySummaryBadge">ขึ้นกะ 0/10 คน • รวม 0.0 ชม.</span>
               </div>
@@ -552,7 +561,7 @@
                     <button type="button" class="seg-btn active" data-groupby="channel">แสดงตาม Channel</button>
                     <button type="button" class="seg-btn" data-groupby="league">แสดงตามลีกกีฬา</button>
                   </div>
-                  <span style="font-size:12px; color:var(--ink-soft);">วันที่แสดง: <strong id="wkSportDateLabel">2026-10-24</strong></span>
+                  <span style="font-size:12px; color:var(--ink-soft);">วันที่แสดง: <strong id="wkSportDateLabel">-</strong></span>
                   <button type="button" class="icon-btn" id="captureWkDailySportBtn" title="บันทึกภาพตารางแจกแจงตาม Channel">📸</button>
                 </div>
               </div>
@@ -605,10 +614,7 @@
                     <option value="Pratya P.">Pratya P.</option>
                   </select>
                   <select id="wkExplorerMonthSelect">
-                    <option value="ALL">ทุกเดือน (ก.ย.–พ.ย. 2026)</option>
-                    <option value="2026-09">กันยายน 2026</option>
-                    <option value="2026-10" selected>ตุลาคม 2026</option>
-                    <option value="2026-11">พฤศจิกายน 2026</option>
+                    <option value="ALL" selected>ทุกเดือน</option>
                   </select>
                 </div>
                 <span id="wkExplorerCount" class="badge Pass">0 รายการ</span>
@@ -651,7 +657,7 @@
             <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(160px, 1fr)); gap:10px; margin-bottom:12px;">
               <div>
                 <label style="font-size:11.5px; color:var(--ink-soft); display:block; margin-bottom:4px;">วันที่ (Date)</label>
-                <input type="date" id="f_date" value="2026-10-24" style="width:100%;">
+                <input type="date" id="f_date" style="width:100%;">
               </div>
               <div>
                 <label style="font-size:11.5px; color:var(--ink-soft); display:block; margin-bottom:4px;">ช่อง (Channel)</label>
@@ -772,9 +778,9 @@
 
                 <div id="reportRangeWrap" style="display:none; align-items:center; gap:6px;">
                   <span style="font-weight:700; font-size:13px;">ช่วงเวลารายงาน:</span>
-                  <input type="date" id="reportFrom" value="2026-10-19">
+                  <input type="date" id="reportFrom">
                   <span>ถึง</span>
-                  <input type="date" id="reportTo" value="2026-10-25">
+                  <input type="date" id="reportTo">
                   <button type="button" id="reportApplyBtn" class="btn sm primary">กรองรายงาน</button>
                 </div>
               </div>
@@ -1098,7 +1104,7 @@
             <div class="card">
               <div class="card-title" style="margin-bottom:8px; color:var(--blue);">1. 🔄 การเชื่อมต่อและจัดการฐานข้อมูล (Database &amp; Sync Control)</div>
               <div style="font-size:13px; line-height:1.7; color:var(--ink-soft); display:flex; flex-direction:column; gap:8px;">
-                <p><strong>• 🔄 ปุ่มดึงข้อมูล (Google Sheet):</strong> อยู่ที่มุมซ้ายล่างของแถบเมนู (ฝั่งซ้าย) เมื่อกดระบบจะเชื่อมต่อไปยังไฟล์สเปรดชีตต้นทางผ่าน Google Visualization API (และซิงก์ตรงกับไฟล์ Excel 1,599 รายการ) เพื่อดึงข้อมูลตารางแข่งขัน วันที่ เวลา ช่อง และรายชื่อวิศวกรที่มอบหมาย พร้อมแปลงวันที่ <code>01-Sep-2026</code> เป็นมาตรฐาน ISO <code>2026-09-01</code> และแปลงเวลาให้อัตโนมัติ จากนั้นจะอัปโหลดบันทึกเข้า Firebase Firestore ทันที</p>
+                <p><strong>• 🔄 ปุ่มดึงข้อมูล (Sync Schedule):</strong> อยู่ที่มุมซ้ายล่างของแถบเมนู (ฝั่งซ้าย) เมื่อกดระบบจะเรียก <code>/api/sync-schedule</code> บน Cloudflare Pages Functions เพื่อดาวน์โหลดและอ่านไฟล์ <code>.xlsx</code> ต้นฉบับจาก Google Drive ครบทุกแถว (แท็บ <code>Event Schedule</code>) พร้อมสร้างรหัสเอกสารแบบ Deterministic (<code>xlsx_&lt;excelRow&gt;_&lt;YYYY-MM-DD&gt;</code>) และลบรายการเก่าที่ไม่มีในตารางล่าสุดออกจาก Firestore อัตโนมัติ หากดึงข้อมูลไม่สำเร็จระบบจะแจ้งสาเหตุชัดเจนโดยไม่โหลดข้อมูลเก่าทับ</p>
                 <p><strong>• 🗑️ ปุ่มลบข้อมูล (Firebase):</strong> อยู่ที่มุมซ้ายล่าง (ฝั่งขวา ติดกับปุ่มดึงข้อมูล) ใช้สำหรับล้างข้อมูลในคอลเลกชัน <code>feeds</code> และ <code>reports</code> ใน Firebase ให้เป็น 0 ทั้งหมด เหมาะสำหรับกรณีที่ต้องการเคลียร์ข้อมูลเก่าที่ค้างอยู่ก่อนที่จะกดดึงข้อมูลชุดใหม่ มีกล่องยืนยันป้องกันการเผลอกดโดน</p>
                 <p><strong>• 🟢 ป้าย Feeds Logged &amp; สถานะผู้ใช้งาน:</strong> แสดงจำนวนรายการฟีดกีฬาที่บันทึกอยู่ในหน่วยความจำปัจจุบันแบบเรียลไทม์ พร้อมแสดงอีเมลของผู้ที่กำลังเข้าสู่ระบบ</p>
                 <p><strong>• 🔍 หน้าต่าง Preview &amp; Validation ก่อนซิงก์:</strong> เมื่อกดปุ่มดึงข้อมูล ระบบจะแสดงยอดรวมรายการใหม่ รายการอัปเดต และแจ้งเตือนแถวที่ข้อมูลไม่ครบ (เช่น ขาดชื่อ Channel หรือเวลา) พร้อมตัวเลือกคงสถานะ <code>Fix / Issue / Wait</code> เดิมไว้ก่อนกดยืนยันเขียนลง Firestore</p>
@@ -1122,7 +1128,7 @@
               <div class="card-title" style="margin-bottom:8px; color:var(--blue);">3. 📊 หน้าภาพรวมการถ่ายทอดสด (Dashboard Overview)</div>
               <div style="font-size:13px; line-height:1.7; color:var(--ink-soft); display:flex; flex-direction:column; gap:8px;">
                 <p><strong>• การ์ดสถิติ 5 ช่อง (Bento KPI Cards):</strong> สรุปยอดรายการทั้งหมด (Total), ปกติ/ผ่านตรวจ (Pass), แก้ไขแล้ว (Fix), พบปัญหา (Issue) และรอดำเนินการ (Wait) พร้อมมีเอฟเฟกต์ยกตัวลอย (Hover Glow) และเส้นสี Gradient ด้านบน</p>
-                <p><strong>• สลับช่วงเวลาดูข้อมูล (Period Filter):</strong> เลือกดูได้ทั้ง <em>รวมทั้งหมด (All)</em>, <em>รายวัน (Daily)</em>, <em>รายสัปดาห์ (Weekly)</em> พร้อมปุ่มเลื่อนสัปดาห์ <code>◀</code> และ <code>▶</code> หรือเลือกดูเฉพาะเดือน <em>ก.ย., ต.ค., พ.ย. 2026</em></p>
+                <p><strong>• สลับช่วงเวลาดูข้อมูล (Period Filter):</strong> เลือกดูได้ทั้ง <em>รวมทั้งหมด (All)</em>, <em>ช่วงวันที่ (Custom Range)</em> และ <em>รายสัปดาห์ (Weekly)</em> พร้อมปุ่มเลื่อนสัปดาห์ <code>◀</code> และ <code>▶</code> โดยระบบจะเลือกสัปดาห์และเดือนล่าสุดที่มีข้อมูลจริงให้อัตโนมัติ</p>
                 <p><strong>• กราฟแนวโน้มรายวัน (Chart by Date):</strong> แสดงจำนวนสถานะแยกตามวัน สลับรูปแบบกราฟได้ 3 แบบ (Stacked Bar, Line, Area Chart)</p>
                 <p><strong>• กราฟสัดส่วนแยกตาม Channel:</strong> แสดง 12 ช่องสัญญาณหลักที่มีรายการแข่งขันสูงสุด สลับดูแบบแนวนอน (Horizontal Bar), Donut Chart หรือ Polar Area ได้</p>
                 <p><strong>• 📸 ปุ่มถ่ายภาพกราฟและสถิติ:</strong> ทุกการ์ดกราฟและการ์ดตัวเลขมีปุ่มกล้องถ่ายรูป <code>📸</code> ที่มุมขวาบน กดเพื่อบันทึกเป็นไฟล์ภาพ PNG คมชัดสูงสำหรับส่งเข้ากลุ่มแชต LINE/Teams ได้ทันที</p>
@@ -1142,7 +1148,7 @@
                 <p><strong>• 5 แถบย่อยในหน้าชั่วโมงทำงาน:</strong></p>
                 <ul style="padding-left:18px; margin:2px 0;">
                   <li><strong>1. สรุปชั่วโมงรายเดือน:</strong> การ์ดจัดอันดับ 10 วิศวกร (มีเหรียญรางวัล 🥇 #1, 🥈 #2, 🥉 #3), กราฟเปรียบเทียบกะ Day vs Night, ตารางสรุปยอด และปุ่ม Export Excel</li>
-                  <li><strong>2. แนวโน้มรายเดือน:</strong> กราฟเปรียบเทียบชั่วโมงสะสม 3 เดือน (ก.ย.–พ.ย. 2026)</li>
+                  <li><strong>2. แนวโน้มรายเดือน:</strong> กราฟและตารางเปรียบเทียบชั่วโมงสะสมครบทุกเดือนที่มีอยู่ในฐานข้อมูลแบบอัตโนมัติ (ไม่จำกัดเดือน)</li>
                   <li><strong>3. ตารางกะรายวัน (Continuous Shift):</strong> แถบ Gantt ไทม์ไลน์ 24 ชั่วโมง (แกน 04:00 ถึง 04:00+1) คำนวณเวลาทำงานยาวต่อเนื่องตั้งแต่นาทีแรกที่เตรียมฟีดแรกจนจบคู่สุดท้ายของวัน</li>
                   <li><strong>4. แจกแจงตามฟีดกีฬา:</strong> แถบไทม์ไลน์และตารางแยกตามช่องและลีกกีฬา แยกสีช่วงเตรียมงานกับช่วงแข่งสดชัดเจน</li>
                   <li><strong>5. ค้นหาแมตช์รายบุคคล:</strong> ค้นหาประวัติการทำงานของวิศวกรแต่ละท่านแบบเจาะลึก</li>
@@ -1295,7 +1301,7 @@
             <span>คงสถานะเดิม (<code>Fix</code> / <code>Issue</code> / <code>Wait</code>) และหมายเหตุที่เคยบันทึกไว้ในระบบ <small id="spPreserveCountHint" style="color:var(--ink-soft); font-weight:500;"></small></span>
           </label>
           <label>
-            <input type="checkbox" id="spRemoveStaleChk">
+            <input type="checkbox" id="spRemoveStaleChk" checked>
             <span>ลบรายการเก่าจากชีตใน Firestore ที่ไม่มีอยู่ในข้อมูลชุดนี้ออกด้วย <small id="spStaleCountHint" style="color:var(--ink-soft); font-weight:500;"></small></span>
           </label>
           <label>
