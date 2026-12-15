@@ -78,6 +78,7 @@
           <span class="sync-pill" id="storageStatusBadge">● พร้อมใช้งาน</span>
         </div>
         <div class="topbar-actions">
+          <button type="button" class="btn sm success" id="syncTitanEdgeBtn" title="ดึงข้อมูล TITAN EDGE Encoder ล่าสุดจาก Google Sheet (แท็บ Summary) ซิงก์เข้า Firebase">🔄 ซิงค์ TITAN EDGE (Sheet)</button>
           <button type="button" class="btn sm" id="openScannerSearchBtn" title="เปิดกล้องสแกน Barcode / QR Code">📷 สแกน S/N / QR</button>
           <button type="button" class="btn sm" id="printAllQrBtn" title="สร้างและพิมพ์สติกเกอร์ QR Code ติดอุปกรณ์">🏷️ พิมพ์ป้าย QR</button>
           <button type="button" class="btn sm" id="openBulkImportBtn">📋 นำเข้า Excel</button>
@@ -92,6 +93,19 @@
       <div class="content-area">
         <!-- VIEW 1: INVENTORY -->
         <section id="view-inventory" class="view active">
+
+          <!-- Prominent Sync Error Banner (never fails silently) -->
+          <div id="equipSyncErrorBanner" class="equip-error-banner" role="alert" aria-live="assertive">
+            <div style="flex:1; min-width:220px;">
+              <div style="font-weight:800; font-size:13.5px;" id="equipSyncErrorTitle">❌ ซิงค์ข้อมูล TITAN EDGE ไม่สำเร็จ</div>
+              <div class="equip-error-detail" id="equipSyncErrorDetail"></div>
+            </div>
+            <div style="display:flex; gap:8px; align-items:center; flex-shrink:0;">
+              <button type="button" class="btn sm primary" id="equipSyncErrorLoginBtn" style="display:none;">🔐 เข้าสู่ระบบ</button>
+              <button type="button" class="btn sm danger" id="equipSyncErrorRetryBtn">🔄 ลองใหม่</button>
+              <button type="button" class="btn sm ghost" id="equipSyncErrorDismissBtn" title="ปิดแถบแจ้งเตือน">✕</button>
+            </div>
+          </div>
 
           <!-- Overdue Alert Banner -->
           <div id="overdueBanner" class="overdue-banner hidden">
@@ -225,6 +239,7 @@
           <label style="font-size:12px; font-weight:700; color:var(--ink-soft); display:block; margin-bottom:4px;">หมวดหมู่ (Category)</label>
           <input type="text" id="f_category" list="catDatalist" placeholder="เช่น Encoder, Laptop, Network, Cable" style="width:100%;">
           <datalist id="catDatalist">
+            <option value="Encoder">
             <option value="Encoder / Decoder">
             <option value="Laptop / PC">
             <option value="Network / Router / Switch">
@@ -364,6 +379,76 @@
         </div>
       </div>
       <div id="qrLabelGrid" class="qr-label-grid"></div>
+    </div>
+  </div>
+
+  <!-- TITAN EDGE Google Sheet Sync Confirmation Modal -->
+  <div id="syncEquipModal" class="modal-backdrop">
+    <div class="card" style="max-width:760px; width:100%;">
+      <div class="card-header">
+        <div>
+          <div class="card-title">🔄 ยืนยันการซิงค์ข้อมูล TITAN EDGE Encoder จาก Google Sheet</div>
+          <div class="card-sub" id="syncEquipSourceLabel">กำลังโหลดข้อมูลจาก /api/sync-equipment...</div>
+        </div>
+        <button type="button" class="btn sm ghost" id="closeSyncEquipModalBtn">✕</button>
+      </div>
+
+      <div class="equip-sync-kpis">
+        <div class="equip-sync-kpi">
+          <span class="lbl">ทั้งหมดจากชีต</span>
+          <span class="val" id="seKpiTotal" style="color:var(--pass);">0</span>
+        </div>
+        <div class="equip-sync-kpi">
+          <span class="lbl">เพิ่มใหม่ (+New)</span>
+          <span class="val" id="seKpiNew" style="color:var(--blue);">+0</span>
+        </div>
+        <div class="equip-sync-kpi">
+          <span class="lbl">อัปเดต (Update)</span>
+          <span class="val" id="seKpiUpdate">0</span>
+        </div>
+        <div class="equip-sync-kpi">
+          <span class="lbl">จำนวนผู้เบิก</span>
+          <span class="val" id="seKpiBorrowers" style="color:var(--issue);">0</span>
+        </div>
+        <div class="equip-sync-kpi">
+          <span class="lbl">อุปกรณ์อื่น (คงไว้)</span>
+          <span class="val" id="seKpiPreserved" style="color:var(--ink-soft);">0</span>
+        </div>
+      </div>
+
+      <div id="syncEquipWarnBox" class="equip-sync-warn"></div>
+
+      <div style="font-size:12px; color:var(--ink-soft); margin-bottom:8px;" id="syncEquipSummaryNote">
+        ระบบจะอัปเดตเฉพาะรายการ TITAN EDGE Encoder (<code>ENC-*</code>) และคงรายการอุปกรณ์อื่นๆ ที่มีอยู่ใน Firestore ไว้ทั้งหมดโดยไม่ลบ
+      </div>
+
+      <div class="table-wrap" style="max-height:240px; overflow-y:auto; margin-bottom:12px;">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>Asset ID</th>
+              <th>ชื่อเครื่อง</th>
+              <th>S/N</th>
+              <th>ผู้เบิก (Col A)</th>
+              <th>สถานะ</th>
+              <th>หมายเหตุ (Col M)</th>
+            </tr>
+          </thead>
+          <tbody id="syncEquipPreviewBody"></tbody>
+        </table>
+      </div>
+
+      <div id="syncEquipProgressWrap" class="equip-sync-progress">
+        <div id="syncEquipProgressText" style="font-size:12px; font-weight:700; font-family:var(--mono); color:var(--blue);">⏳ กำลังบันทึกเข้า Firebase Firestore...</div>
+        <div class="equip-sync-progress-bar">
+          <div id="syncEquipProgressFill" class="equip-sync-progress-fill"></div>
+        </div>
+      </div>
+
+      <div style="display:flex; justify-content:flex-end; gap:8px;">
+        <button type="button" class="btn ghost" id="cancelSyncEquipBtn">ยกเลิก</button>
+        <button type="button" class="btn primary" id="confirmSyncEquipBtn">✅ ยืนยันซิงก์ลง Firestore</button>
+      </div>
     </div>
   </div>
 

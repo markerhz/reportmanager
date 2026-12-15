@@ -8,7 +8,9 @@
     "cleanup": "node scripts/firestore-maintenance.mjs cleanup",
     "check": "node scripts/firestore-maintenance.mjs check",
     "sync": "node scripts/sync-sheets.mjs",
-    "sync:dry-run": "node scripts/sync-sheets.mjs --dry-run"
+    "sync:dry-run": "node scripts/sync-sheets.mjs --dry-run",
+    "sync:equipment": "node scripts/sync-equipment.mjs",
+    "sync:equipment:dry-run": "node scripts/sync-equipment.mjs --dry-run"
   },
   "dependencies": {
     "firebase-admin": "^13.4.0",

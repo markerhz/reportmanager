@@ -240,6 +240,82 @@ body {
 }
 .overdue-banner.hidden { display: none; }
 
+/* Equipment Sync Error Banner & Preview Modal */
+.equip-error-banner {
+  display: none;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 14px 18px;
+  border-radius: var(--radius);
+  background: var(--fix-bg);
+  border: 1.5px solid rgba(239, 68, 68, 0.42);
+  color: var(--fix);
+  box-shadow: var(--shadow);
+  flex-wrap: wrap;
+}
+.equip-error-banner.visible { display: flex; }
+.equip-error-detail {
+  font-family: var(--mono);
+  font-size: 12px;
+  color: var(--ink);
+  margin-top: 4px;
+  word-break: break-word;
+  line-height: 1.5;
+}
+.equip-sync-kpis {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+  gap: 10px;
+  margin-bottom: 14px;
+}
+.equip-sync-kpi {
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.equip-sync-kpi .lbl { font-size: 11px; font-weight: 700; color: var(--ink-soft); }
+.equip-sync-kpi .val { font-family: var(--mono); font-size: 20px; font-weight: 800; color: var(--ink); }
+.equip-sync-warn {
+  display: none;
+  background: var(--issue-bg);
+  color: var(--issue);
+  border: 1px solid rgba(245, 158, 11, 0.35);
+  border-radius: var(--radius-sm);
+  padding: 9px 12px;
+  font-size: 12px;
+  font-weight: 600;
+  margin-bottom: 12px;
+}
+.equip-sync-progress {
+  display: none;
+  flex-direction: column;
+  gap: 6px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 10px 12px;
+  margin-bottom: 12px;
+}
+.equip-sync-progress-bar {
+  width: 100%;
+  height: 8px;
+  background: var(--border);
+  border-radius: 99px;
+  overflow: hidden;
+}
+.equip-sync-progress-fill {
+  height: 100%;
+  width: 0%;
+  background: linear-gradient(90deg, var(--blue), var(--pass));
+  transition: width 0.2s ease;
+}
+.sync-pill.error { background: var(--fix-bg); color: var(--fix); }
+
 /* Stat Grid */
 .stat-grid {
   display: grid;

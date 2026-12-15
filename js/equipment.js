@@ -4,6 +4,9 @@ import { auth, db, isLocalPreviewHost, formatFirebaseError, applyStoredTheme, to
 
 const LS_ASSETS_KEY = "aisplay_it_equipment_v1";
 const LS_LOGS_KEY = "aisplay_it_equipment_logs_v1";
+export const SYNC_EQUIPMENT_ENDPOINT = "/api/sync-equipment";
+export const EQUIPMENT_SOURCE_TAG = "google-sheet-equipment";
+const EQUIPMENT_BATCH_LIMIT = 400;
 
 const SAMPLE_ASSETS = [
   { id: "IT-001", assetId: "IT-001", name: "Kiloview E3 Dual-Channel Encoder", category: "Encoder / Decoder", brand: "Kiloview E3", serial: "KV-E3-2026001", location: "ห้อง MCR SC Tower Fl.6", qtyTotal: 1, qtyOut: 0, status: "Available", holder: "", dueDate: "", notes: "พร้อมอะแดปเตอร์ + สาย SDI 1 เส้น" },
@@ -11,6 +14,7 @@ const SAMPLE_ASSETS = [
   { id: "IT-003", assetId: "IT-003", name: "MikroTik hEX S Gigabit Router", category: "Network / Router / Switch", brand: "MikroTik RB760iGS", serial: "MTK-760-44182", location: "ห้อง Stock IT", qtyTotal: 1, qtyOut: 1, status: "CheckedOut", holder: "Kamol K.", dueDate: "2026-11-23", notes: "ใช้สำรองงานออกกอง OB" },
   { id: "IT-004", assetId: "IT-004", name: "สาย SDI Belden 1694A (10m)", category: "Cable / Adapter / Power", brand: "Belden", serial: "CABLE-SDI-10M", location: "ตู้เก็บอุปกรณ์ B", qtyTotal: 20, qtyOut: 4, status: "PartialOut", holder: "Sippawit W. (4)", dueDate: "2026-11-28", notes: "สายสัญญาณออกกอง" }
 ];
+const SAMPLE_ASSET_IDS = new Set(SAMPLE_ASSETS.map(a => a.id));
 
 let currentUser = null;
 let assets = [];
@@ -20,6 +24,51 @@ let checkoutTargetId = null;
 let checkoutActionType = "OUT";
 let html5QrScanner = null;
 let scannerMode = "search";
+let isSyncingBatch = false;
+let hasCloudSnapshot = false;
+let pendingEquipSync = null;
+
+function sanitizeForFirestore(obj) {
+  const clean = {};
+  Object.entries(obj || {}).forEach(([k, v]) => {
+    if (v !== undefined) clean[k] = v;
+  });
+  return clean;
+}
+
+export function isEquipmentSheetDoc(doc) {
+  if (!doc) return false;
+  if (doc.source === EQUIPMENT_SOURCE_TAG) return true;
+  const id = String(doc.id || doc.assetId || "").trim();
+  return /^ENC-\d+$/i.test(id);
+}
+
+function showEquipSyncError(title, detail, { showLogin = false } = {}) {
+  const banner = document.getElementById("equipSyncErrorBanner");
+  const titleEl = document.getElementById("equipSyncErrorTitle");
+  const detailEl = document.getElementById("equipSyncErrorDetail");
+  const loginBtn = document.getElementById("equipSyncErrorLoginBtn");
+  const retryBtn = document.getElementById("equipSyncErrorRetryBtn");
+  if (titleEl) titleEl.textContent = title || "❌ ซิงค์ข้อมูล TITAN EDGE ไม่สำเร็จ";
+  if (detailEl) detailEl.textContent = detail || "ไม่ทราบสาเหตุ";
+  if (loginBtn) loginBtn.style.display = showLogin ? "inline-flex" : "none";
+  if (retryBtn) retryBtn.style.display = showLogin ? "none" : "inline-flex";
+  if (banner) banner.classList.add("visible");
+  const badge = document.getElementById("storageStatusBadge");
+  if (badge) {
+    badge.className = "sync-pill error";
+    badge.textContent = showLogin ? "⚠️ กรุณาเข้าสู่ระบบก่อนซิงค์" : "⚠️ ซิงค์ TITAN EDGE ไม่สำเร็จ";
+  }
+}
+
+function hideEquipSyncError() {
+  const banner = document.getElementById("equipSyncErrorBanner");
+  if (banner) banner.classList.remove("visible");
+  const badge = document.getElementById("storageStatusBadge");
+  if (badge && badge.classList.contains("error")) {
+    setStorageBadge(db && (auth?.currentUser || currentUser) ? "cloud" : "local");
+  }
+}
 
 function escapeHtml(s) {
   return String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
@@ -130,8 +179,10 @@ async function saveLogToCloud(logItem) {
 function startCloudListeners() {
   if (!db) return;
   db.collection("equipment").onSnapshot(snap => {
+    if (isSyncingBatch) return;
     setStorageBadge("cloud");
     if (!snap.empty) {
+      hasCloudSnapshot = true;
       assets = snap.docs.map(d => normalizeAsset({ id: d.id, ...d.data() }));
       saveLocalData();
       renderAll();
@@ -145,6 +196,382 @@ function startCloudListeners() {
       renderLogs();
     }
   }, () => {});
+}
+
+/* ===== TITAN EDGE GOOGLE SHEET SYNC (/api/sync-equipment) ===== */
+export async function fetchEquipmentFromApi(endpoint = SYNC_EQUIPMENT_ENDPOINT) {
+  let res;
+  try {
+    res = await fetch(endpoint, {
+      method: "GET",
+      cache: "no-store",
+      headers: { Accept: "application/json" }
+    });
+  } catch (netErr) {
+    const err = new Error(`ไม่สามารถเชื่อมต่อ ${endpoint} ได้ (${netErr?.message || "Network Error"})`);
+    err.code = "NETWORK_ERROR";
+    err.status = 0;
+    throw err;
+  }
+
+  let rawText = "";
+  try {
+    rawText = await res.text();
+  } catch (readErr) {
+    const err = new Error(`อ่านข้อมูลตอบกลับจาก ${endpoint} ไม่สำเร็จ (HTTP ${res.status})`);
+    err.code = "READ_ERROR";
+    err.status = res.status;
+    throw err;
+  }
+
+  let payload = null;
+  try {
+    payload = rawText ? JSON.parse(rawText) : null;
+  } catch (parseErr) {
+    const snippet = rawText.replace(/\s+/g, " ").trim().slice(0, 140);
+    const err = new Error(
+      res.ok
+        ? `เซิร์ฟเวอร์ตอบกลับไม่ใช่ JSON จาก ${endpoint} (HTTP ${res.status}) — ตรวจสอบว่าเปิดใช้งานบน Cloudflare Pages แล้ว`
+        : `HTTP ${res.status} ${res.statusText || ""} จาก ${endpoint}${snippet ? ` — ${snippet}` : ""}`
+    );
+    err.code = "INVALID_JSON";
+    err.status = res.status;
+    throw err;
+  }
+
+  if (!res.ok || !payload || payload.ok !== true) {
+    const codePart = payload?.code ? `[${payload.code}] ` : "";
+    const msgPart = payload?.error || `HTTP ${res.status} ${res.statusText || "Request failed"}`;
+    const detailsPart = payload?.details ? ` — ${payload.details}` : "";
+    const err = new Error(`HTTP ${res.status} ${codePart}${msgPart}${detailsPart}`.trim());
+    err.code = payload?.code || `HTTP_${res.status}`;
+    err.status = res.status;
+    err.details = payload?.details || "";
+    throw err;
+  }
+
+  if (!Array.isArray(payload.items) || payload.items.length === 0) {
+    const err = new Error("เซิร์ฟเวอร์ตอบกลับสำเร็จแต่ไม่พบรายการ TITAN EDGE ในชีต (0 รายการ)");
+    err.code = "EMPTY_EQUIPMENT";
+    err.status = res.status;
+    throw err;
+  }
+
+  const nowIso = payload.syncedAt || new Date().toISOString();
+  const seenIds = new Set();
+  const normalizedItems = [];
+
+  for (let i = 0; i < payload.items.length; i++) {
+    const raw = payload.items[i];
+    if (!raw || typeof raw !== "object") continue;
+    const rawId = String(raw.id || raw.assetId || "").trim();
+    if (!rawId) continue;
+    const cleanId = rawId.replace(/[^a-zA-Z0-9_-]/g, "_");
+    if (seenIds.has(cleanId)) continue;
+    seenIds.add(cleanId);
+
+    const item = normalizeAsset({
+      id: cleanId,
+      assetId: String(raw.assetId || cleanId).trim(),
+      name: String(raw.name || "").trim(),
+      brand: String(raw.brand || "TITAN EDGE").trim(),
+      category: String(raw.category || "Encoder").trim(),
+      serial: String(raw.serial || "").trim(),
+      qtyTotal: Math.max(1, parseInt(raw.qtyTotal, 10) || 1),
+      qtyOut: Math.max(0, parseInt(raw.qtyOut, 10) || 0),
+      status: raw.status || (raw.holder ? "CheckedOut" : "Available"),
+      holder: String(raw.holder || "").trim(),
+      location: String(raw.location || "").trim(),
+      dueDate: String(raw.dueDate || "").trim(),
+      notes: String(raw.notes || "").trim(),
+      ...(raw.sheetStatus !== undefined ? { sheetStatus: String(raw.sheetStatus || "").trim() } : {}),
+      ...(Number.isFinite(Number(raw.excelRow)) ? { excelRow: Number(raw.excelRow) } : {}),
+      source: String(raw.source || EQUIPMENT_SOURCE_TAG),
+      updatedAt: String(raw.updatedAt || nowIso)
+    });
+    normalizedItems.push(item);
+  }
+
+  if (normalizedItems.length === 0) {
+    const err = new Error("ไม่พบรายการอุปกรณ์ที่ผ่านการตรวจสอบความถูกต้องจาก /api/sync-equipment");
+    err.code = "EMPTY_VALID_EQUIPMENT";
+    err.status = res.status;
+    throw err;
+  }
+
+  return {
+    ok: true,
+    source: payload.source || { mode: "cloudflare-sheets-xlsx", label: "Google Sheets (Summary via /api/sync-equipment)" },
+    syncedAt: nowIso,
+    count: normalizedItems.length,
+    stats: payload.stats || {},
+    items: normalizedItems
+  };
+}
+
+export function computeEquipmentSyncSummary(pulledPayload, existingAssets = assets) {
+  const items = pulledPayload?.items || [];
+  const existingById = new Map();
+  const unrelatedExisting = [];
+
+  (existingAssets || []).forEach(a => {
+    existingById.set(a.id, a);
+    if (!isEquipmentSheetDoc(a)) {
+      if (hasCloudSnapshot || !SAMPLE_ASSET_IDS.has(a.id)) {
+        unrelatedExisting.push(a);
+      }
+    }
+  });
+
+  let newCount = 0;
+  let updateCount = 0;
+  items.forEach(item => {
+    if (existingById.has(item.id)) updateCount++;
+    else newCount++;
+  });
+
+  const borrowerSet = new Set(items.map(i => i.holder).filter(Boolean));
+  const statsBorrowers = pulledPayload?.stats?.borrowerCounts
+    ? Object.keys(pulledPayload.stats.borrowerCounts).filter(k => k && k !== "(ว่าง/พร้อมใช้งาน)")
+    : [];
+
+  return {
+    totalCount: items.length,
+    newCount,
+    updateCount,
+    borrowerCount: Math.max(borrowerSet.size, statsBorrowers.length),
+    preservedUnrelatedCount: unrelatedExisting.length,
+    duplicateSerials: Array.isArray(pulledPayload?.stats?.duplicateSerials) ? pulledPayload.stats.duplicateSerials : [],
+    sheetIssueRowsCount: Number(pulledPayload?.stats?.sheetIssueRowsCount || 0)
+  };
+}
+
+export async function upsertEquipmentBatchToFirestore(
+  items,
+  { dbInstance = db, user = auth?.currentUser || currentUser, progressCb = null, batchLimit = EQUIPMENT_BATCH_LIMIT } = {}
+) {
+  if (!dbInstance) {
+    return { ok: false, error: "ไม่ได้เชื่อมต่อ Firebase Firestore", writtenCount: 0, batchesCommitted: 0 };
+  }
+  if (!user) {
+    return { ok: false, error: "กรุณาเข้าสู่ระบบ Firebase ก่อนซิงก์ข้อมูลอุปกรณ์ลง Firestore", writtenCount: 0, batchesCommitted: 0 };
+  }
+  if (!Array.isArray(items) || items.length === 0) {
+    return { ok: true, error: "", writtenCount: 0, batchesCommitted: 0 };
+  }
+
+  const limit = Math.max(1, Math.min(400, batchLimit || EQUIPMENT_BATCH_LIMIT));
+  const actorEmail = user.email || "web-equipment-sync";
+  let written = 0;
+  let batchesCommitted = 0;
+
+  isSyncingBatch = true;
+  try {
+    let batch = dbInstance.batch();
+    let opCount = 0;
+    for (let i = 0; i < items.length; i++) {
+      const item = items[i];
+      const docId = String(item.id || item.assetId).replace(/[^a-zA-Z0-9_-]/g, "_");
+      const docRef = dbInstance.collection("equipment").doc(docId);
+      const payload = sanitizeForFirestore({
+        ...item,
+        id: docId,
+        source: item.source || EQUIPMENT_SOURCE_TAG,
+        updatedBy: actorEmail
+      });
+      batch.set(docRef, payload, { merge: true });
+      opCount++;
+      written++;
+
+      if (opCount >= limit) {
+        await batch.commit();
+        batchesCommitted++;
+        if (progressCb) progressCb(written, items.length);
+        batch = dbInstance.batch();
+        opCount = 0;
+      }
+    }
+    if (opCount > 0) {
+      await batch.commit();
+      batchesCommitted++;
+      if (progressCb) progressCb(written, items.length);
+    }
+    return { ok: true, error: "", writtenCount: written, batchesCommitted };
+  } catch (err) {
+    console.error("Equipment Firestore batch upsert error:", err);
+    return { ok: false, error: formatFirebaseError(err), writtenCount: written, batchesCommitted };
+  } finally {
+    isSyncingBatch = false;
+  }
+}
+
+function closeSyncEquipModal() {
+  const modal = document.getElementById("syncEquipModal");
+  if (modal) modal.classList.remove("open");
+  pendingEquipSync = null;
+}
+
+function renderSyncEquipModal(pulledPayload, summary) {
+  const srcLabel = document.getElementById("syncEquipSourceLabel");
+  if (srcLabel) {
+    srcLabel.textContent = `แหล่งข้อมูล: ${pulledPayload.source?.label || "/api/sync-equipment"} • ทั้งหมด ${summary.totalCount.toLocaleString()} เครื่อง (${summary.borrowerCount} ผู้เบิก)`;
+  }
+  const setTxt = (id, val) => { const el = document.getElementById(id); if (el) el.textContent = val; };
+  setTxt("seKpiTotal", summary.totalCount.toLocaleString());
+  setTxt("seKpiNew", `+${summary.newCount.toLocaleString()}`);
+  setTxt("seKpiUpdate", summary.updateCount.toLocaleString());
+  setTxt("seKpiBorrowers", summary.borrowerCount.toLocaleString());
+  setTxt("seKpiPreserved", summary.preservedUnrelatedCount.toLocaleString());
+
+  const warnBox = document.getElementById("syncEquipWarnBox");
+  if (warnBox) {
+    const warnParts = [];
+    if (summary.duplicateSerials.length > 0) {
+      const snList = summary.duplicateSerials.map(d => `${d.serial} (${d.count} เครื่อง)`).join(", ");
+      warnParts.push(`พบ S/N ซ้ำในชีต: ${snList} (ระบบแยกรหัสเป็น ENC-001..ENC-070 ไม่เขียนทับกัน)`);
+    }
+    if (summary.sheetIssueRowsCount > 0) {
+      warnParts.push(`มี ${summary.sheetIssueRowsCount} เครื่องที่ชีตระบุสถานะ "มีปัญหา" (บันทึกไว้ใน sheetStatus)`);
+    }
+    if (warnParts.length > 0) {
+      warnBox.textContent = "⚠️ " + warnParts.join(" • ");
+      warnBox.style.display = "block";
+    } else {
+      warnBox.style.display = "none";
+    }
+  }
+
+  const noteEl = document.getElementById("syncEquipSummaryNote");
+  if (noteEl) {
+    noteEl.innerHTML = `จะเพิ่มใหม่ <strong>${summary.newCount}</strong> รายการ และอัปเดต <strong>${summary.updateCount}</strong> รายการ (หมวด <code>Encoder</code> • ยี่ห้อ <code>TITAN EDGE</code>) — รายการอุปกรณ์อื่นๆ จำนวน <strong>${summary.preservedUnrelatedCount}</strong> รายการจะยังคงไว้ครบถ้วนไม่ถูกลบ`;
+  }
+
+  const tbody = document.getElementById("syncEquipPreviewBody");
+  if (tbody) {
+    tbody.innerHTML = pulledPayload.items.map(a => `
+      <tr>
+        <td style="font-family:var(--mono); font-weight:700; white-space:nowrap;">${escapeHtml(a.assetId)}</td>
+        <td style="font-weight:700;">${escapeHtml(a.name)}</td>
+        <td><span class="sn-pill">${escapeHtml(a.serial || "-")}</span></td>
+        <td style="font-weight:600;">${escapeHtml(a.holder || "—")}</td>
+        <td><span class="badge ${escapeHtml(a.status)}">${escapeHtml(statusLabelThai(a.status))}</span></td>
+        <td style="font-size:11.5px; color:var(--ink-soft);">${escapeHtml(a.notes || "—")}</td>
+      </tr>
+    `).join("");
+  }
+
+  const progWrap = document.getElementById("syncEquipProgressWrap");
+  if (progWrap) progWrap.style.display = "none";
+  const progFill = document.getElementById("syncEquipProgressFill");
+  if (progFill) progFill.style.width = "0%";
+  const confirmBtn = document.getElementById("confirmSyncEquipBtn");
+  if (confirmBtn) {
+    confirmBtn.disabled = false;
+    confirmBtn.textContent = `✅ ยืนยันซิงก์ ${summary.totalCount} รายการลง Firestore`;
+  }
+}
+
+async function startSyncTitanEdge() {
+  const activeUser = (auth && auth.currentUser) || currentUser;
+  if (!activeUser) {
+    const msg = "กรุณาเข้าสู่ระบบ Firebase Auth ก่อนกดซิงค์ข้อมูล TITAN EDGE ลง Firestore";
+    showEquipSyncError("🔐 ต้องเข้าสู่ระบบ Firebase ก่อนซิงค์ข้อมูล", msg, { showLogin: true });
+    showToast("⚠️ " + msg);
+    return;
+  }
+
+  const syncBtn = document.getElementById("syncTitanEdgeBtn");
+  const origLabel = syncBtn ? syncBtn.textContent : "🔄 ซิงค์ TITAN EDGE (Sheet)";
+  if (syncBtn) {
+    syncBtn.disabled = true;
+    syncBtn.textContent = "⏳ กำลังดึงข้อมูล TITAN EDGE...";
+  }
+  hideEquipSyncError();
+
+  try {
+    const pulled = await fetchEquipmentFromApi();
+    const summary = computeEquipmentSyncSummary(pulled, assets);
+    pendingEquipSync = { pulled, summary };
+    renderSyncEquipModal(pulled, summary);
+    document.getElementById("syncEquipModal")?.classList.add("open");
+  } catch (err) {
+    console.error("Equipment sync (/api/sync-equipment) failed:", err);
+    const reason = err?.message || String(err);
+    showEquipSyncError("❌ ดึงข้อมูล TITAN EDGE จาก /api/sync-equipment ไม่สำเร็จ", reason);
+    showToast("❌ ซิงค์ไม่สำเร็จ: " + reason);
+  } finally {
+    if (syncBtn) {
+      syncBtn.disabled = false;
+      syncBtn.textContent = origLabel;
+    }
+  }
+}
+
+async function confirmSyncTitanEdge() {
+  if (!pendingEquipSync) return;
+  const activeUser = (auth && auth.currentUser) || currentUser;
+  if (!activeUser) {
+    showEquipSyncError("🔐 เซสชันหมดอายุ", "กรุณาเข้าสู่ระบบ Firebase ใหม่ก่อนยืนยันการซิงก์", { showLogin: true });
+    closeSyncEquipModal();
+    return;
+  }
+
+  const { pulled, summary } = pendingEquipSync;
+  const confirmBtn = document.getElementById("confirmSyncEquipBtn");
+  const progWrap = document.getElementById("syncEquipProgressWrap");
+  const progText = document.getElementById("syncEquipProgressText");
+  const progFill = document.getElementById("syncEquipProgressFill");
+
+  if (confirmBtn) confirmBtn.disabled = true;
+  if (progWrap) progWrap.style.display = "flex";
+  if (progText) {
+    progText.style.color = "var(--blue)";
+    progText.textContent = `⏳ กำลังซิงก์ ${pulled.items.length} รายการเข้า Firestore...`;
+  }
+  if (progFill) progFill.style.width = "10%";
+
+  const res = await upsertEquipmentBatchToFirestore(pulled.items, {
+    dbInstance: db,
+    user: activeUser,
+    progressCb: (done, total) => {
+      const pct = total > 0 ? Math.min(100, Math.round((done / total) * 100)) : 100;
+      if (progFill) progFill.style.width = `${pct}%`;
+      if (progText) progText.textContent = `⏳ บันทึกเข้า Firestore แล้ว ${done} / ${total} รายการ (${pct}%)`;
+    }
+  });
+
+  if (!res.ok) {
+    if (progText) {
+      progText.style.color = "var(--fix)";
+      progText.textContent = `❌ บันทึกเข้า Firestore ไม่สำเร็จ: ${res.error}`;
+    }
+    if (confirmBtn) confirmBtn.disabled = false;
+    showEquipSyncError("❌ บันทึกข้อมูล TITAN EDGE ลง Firestore ไม่สำเร็จ", res.error);
+    showToast("❌ บันทึก Firestore ไม่สำเร็จ: " + res.error);
+    return;
+  }
+
+  // Merge into local state immediately: upsert all pulled ENC-* items & preserve all unrelated docs
+  const pulledById = new Map(pulled.items.map(item => [item.id, item]));
+  const preservedUnrelated = assets.filter(a => {
+    if (pulledById.has(a.id)) return false;
+    if (isEquipmentSheetDoc(a)) return true; // Keep existing sheet docs not overwritten
+    return hasCloudSnapshot || !SAMPLE_ASSET_IDS.has(a.id);
+  });
+  assets = [...pulled.items, ...preservedUnrelated];
+  hasCloudSnapshot = true;
+  saveLocalData();
+  renderAll();
+  setStorageBadge("cloud");
+  hideEquipSyncError();
+
+  if (progFill) progFill.style.width = "100%";
+  if (progText) {
+    progText.style.color = "var(--pass)";
+    progText.textContent = `✅ ซิงก์สำเร็จ! บันทึก ${res.writtenCount} รายการ (${summary.newCount} เพิ่มใหม่, ${summary.updateCount} อัปเดต) ลง Firestore แล้ว`;
+  }
+  showToast(`✅ ซิงก์ TITAN EDGE สำเร็จ ${res.writtenCount} เครื่อง (${summary.borrowerCount} ผู้เบิก) ลง Firestore แล้ว!`);
+  setTimeout(() => closeSyncEquipModal(), 650);
 }
 
 function statusLabelThai(st) {
@@ -246,6 +673,7 @@ function renderInventory() {
         <td>
           <div style="font-weight:700; color:var(--ink);">${escapeHtml(a.name)}</div>
           ${a.brand ? `<div style="font-size:11.5px; color:var(--ink-soft);">${escapeHtml(a.brand)}</div>` : ""}
+          ${a.notes ? `<div style="font-size:11px; color:var(--issue); margin-top:2px;">📝 ${escapeHtml(a.notes)}</div>` : ""}
         </td>
         <td>${escapeHtml(a.category || "-")}</td>
         <td><span class="sn-pill">${escapeHtml(a.serial || "-")}</span></td>
@@ -710,6 +1138,18 @@ window.addEventListener("DOMContentLoaded", () => {
     renderInventory();
   });
   document.getElementById("searchLogBox").addEventListener("input", renderLogs);
+
+  document.getElementById("syncTitanEdgeBtn")?.addEventListener("click", startSyncTitanEdge);
+  document.getElementById("equipSyncErrorRetryBtn")?.addEventListener("click", startSyncTitanEdge);
+  document.getElementById("equipSyncErrorDismissBtn")?.addEventListener("click", hideEquipSyncError);
+  document.getElementById("equipSyncErrorLoginBtn")?.addEventListener("click", () => {
+    hideEquipSyncError();
+    loginGate.classList.remove("hidden");
+    appRoot.classList.add("app-hidden");
+  });
+  document.getElementById("closeSyncEquipModalBtn")?.addEventListener("click", closeSyncEquipModal);
+  document.getElementById("cancelSyncEquipBtn")?.addEventListener("click", closeSyncEquipModal);
+  document.getElementById("confirmSyncEquipBtn")?.addEventListener("click", confirmSyncTitanEdge);
 
   document.getElementById("openAddAssetBtn").addEventListener("click", () => openAssetModal(null));
   document.getElementById("closeAssetModalBtn").addEventListener("click", closeAssetModal);
